@@ -27,6 +27,7 @@ fn main() {
         for dll in [
             "d2d1.dll",
             "dwrite.dll",
+            "dwmapi.dll",
             "uiautomationcore.dll",
             "mmdevapi.dll",
             "propsys.dll",

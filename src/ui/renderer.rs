@@ -2,19 +2,20 @@ use crate::core::types::{CaptureModeStatus, MIN_DB_X10};
 use crate::ui::controls::{
     ControlId, ControlNode, DeviceCardVisualState, DeviceRowState, DipRect, UiState,
 };
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{ThemeKind, ThemePalette};
 use windows::core::{w, Interface, HRESULT};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1GradientStopCollection,
+    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -34,6 +35,8 @@ struct TextFormats {
     small_bold: IDWriteTextFormat,
     center: IDWriteTextFormat,
     right_small: IDWriteTextFormat,
+    mono_small: IDWriteTextFormat,
+    mono_right: IDWriteTextFormat,
 }
 
 pub struct D2dRenderer {
@@ -174,29 +177,50 @@ impl D2dRenderer {
         let brush_meter_track = create_solid_color_brush(rt_ref, &p.meter_track)?;
         let brush_meter_low = create_solid_color_brush(rt_ref, &p.meter_low)?;
         let brush_meter_mid = create_solid_color_brush(rt_ref, &p.meter_mid)?;
-        let brush_meter_high = create_solid_color_brush(rt_ref, &p.meter_high)?;
         let brush_focus = create_solid_color_brush(rt_ref, &p.focus_ring)?;
         let brush_scroll_track = create_solid_color_brush(rt_ref, &p.scrollbar_track)?;
         let brush_scroll_thumb = create_solid_color_brush(rt_ref, &p.scrollbar_thumb)?;
 
+        let is_hc = p.kind == ThemeKind::HighContrast;
+        let grad_header_bar = create_linear_gradient_brush(
+            rt_ref,
+            D2D_POINT_2F { x: 0.0, y: 0.0 },
+            D2D_POINT_2F {
+                x: w.max(100.0),
+                y: 0.0,
+            },
+            &p.accent_grad_start,
+            &p.accent_grad_end,
+        )?;
+        let grad_emblem = create_linear_gradient_brush(
+            rt_ref,
+            D2D_POINT_2F { x: 16.0, y: 39.0 },
+            D2D_POINT_2F { x: 42.0, y: 13.0 },
+            &p.accent_grad_start,
+            &p.accent_grad_end,
+        )?;
+
         // 1. Header background & title
         rt.FillRectangle(&d2d_rect(0.0, 0.0, w, 52.0), &brush_header);
         rt.FillRectangle(&d2d_rect(0.0, 51.0, w, 52.0), &brush_border);
+        if is_hc {
+            rt.FillRectangle(&d2d_rect(0.0, 0.0, w, 2.5), &brush_accent);
+        } else {
+            rt.FillRectangle(&d2d_rect(0.0, 0.0, w, 2.5), &grad_header_bar);
+        }
 
-        // Mini brand emblem
+        // Vector acoustic fan-out brand emblem (16..42, 13..39)
         let emblem = D2D1_ROUNDED_RECT {
             rect: d2d_rect(16.0, 13.0, 42.0, 39.0),
-            radiusX: 6.0,
-            radiusY: 6.0,
+            radiusX: 6.5,
+            radiusY: 6.5,
         };
-        rt.FillRoundedRectangle(&emblem, &brush_accent);
-        draw_text(
-            rt,
-            "MA",
-            &self.formats.small_bold,
-            d2d_rect(16.0, 13.0, 42.0, 39.0),
-            &brush_text_accent,
-        );
+        if is_hc {
+            rt.FillRoundedRectangle(&emblem, &brush_accent);
+        } else {
+            rt.FillRoundedRectangle(&emblem, &grad_emblem);
+        }
+        draw_brand_emblem_vector(rt, 16.0, 13.0, 26.0, &brush_text_accent);
         draw_text(
             rt,
             "Multi-Audio",
@@ -482,6 +506,7 @@ impl D2dRenderer {
                     state,
                     idx,
                     row,
+                    p,
                     &CardBrushes {
                         card: &brush_card,
                         card_dim: &brush_card_dim,
@@ -500,7 +525,6 @@ impl D2dRenderer {
                         meter_track: &brush_meter_track,
                         meter_low: &brush_meter_low,
                         meter_mid: &brush_meter_mid,
-                        meter_high: &brush_meter_high,
                     },
                 );
             }
@@ -590,7 +614,6 @@ struct CardBrushes<'a> {
     meter_track: &'a ID2D1SolidColorBrush,
     meter_low: &'a ID2D1SolidColorBrush,
     meter_mid: &'a ID2D1SolidColorBrush,
-    meter_high: &'a ID2D1SolidColorBrush,
 }
 
 unsafe fn draw_device_card(
@@ -599,9 +622,11 @@ unsafe fn draw_device_card(
     state: &UiState,
     idx: usize,
     row: &DeviceRowState,
+    palette: &ThemePalette,
     b: &CardBrushes<'_>,
 ) {
     let vis = row.visual_state();
+    let is_hc = palette.kind == ThemeKind::HighContrast;
     let dimmed = !row.is_online
         || !row.enabled
         || matches!(vis, DeviceCardVisualState::BlockedByFeedbackGuard);
@@ -621,6 +646,35 @@ unsafe fn draw_device_card(
         _ => b.border,
     };
     rt.DrawRoundedRectangle(&card_rr, border_brush, 1.0, None);
+
+    if matches!(vis, DeviceCardVisualState::ActiveStreaming) && !is_hc {
+        let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
+        if let Ok(rail_grad) = create_linear_gradient_brush(
+            rt_ref,
+            D2D_POINT_2F {
+                x: row.card_rect.left,
+                y: row.card_rect.bottom,
+            },
+            D2D_POINT_2F {
+                x: row.card_rect.left,
+                y: row.card_rect.top,
+            },
+            &palette.accent_grad_start,
+            &palette.accent_grad_end,
+        ) {
+            let rail = D2D1_ROUNDED_RECT {
+                rect: d2d_rect(
+                    row.card_rect.left + 1.5,
+                    row.card_rect.top + 8.0,
+                    row.card_rect.left + 4.5,
+                    row.card_rect.bottom - 8.0,
+                ),
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            rt.FillRoundedRectangle(&rail, &rail_grad);
+        }
+    }
 
     if !row.is_online {
         // Offline saved card
@@ -754,7 +808,7 @@ unsafe fn draw_device_card(
     draw_text(
         rt,
         &fmt_str,
-        &formats.right_small,
+        &formats.mono_right,
         d2d_rect(
             row.card_rect.right - 204.0,
             row.card_rect.top + 10.0,
@@ -803,6 +857,29 @@ unsafe fn draw_device_card(
 
     if let Some(vol_ctrl) = state.control_by_id(ControlId::DeviceVolume(idx)) {
         let norm = (row.volume_percent as f32 / 200.0).clamp(0.0, 1.0);
+        let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
+        let grad_fill = if !is_hc && vol_ctrl.enabled {
+            create_linear_gradient_brush(
+                rt_ref,
+                D2D_POINT_2F {
+                    x: vol_ctrl.rect.left,
+                    y: vol_ctrl.rect.top,
+                },
+                D2D_POINT_2F {
+                    x: vol_ctrl.rect.right,
+                    y: vol_ctrl.rect.top,
+                },
+                &palette.accent_grad_start,
+                &palette.accent_grad_end,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let fill_brush: &ID2D1Brush = match &grad_fill {
+            Some(gb) => gb,
+            None => b.accent,
+        };
         draw_slider(
             rt,
             vol_ctrl.rect,
@@ -810,14 +887,14 @@ unsafe fn draw_device_card(
             Some(0.5), // 100% unity marker
             vol_ctrl.enabled,
             b.meter_track,
-            b.accent,
+            fill_brush,
             b.ctrl_border,
             b.text,
         );
         draw_text(
             rt,
             &format!("{}%", row.volume_percent),
-            &formats.small_bold,
+            &formats.mono_small,
             d2d_rect(
                 vol_ctrl.rect.right + 6.0,
                 row2_y,
@@ -974,46 +1051,49 @@ unsafe fn draw_device_card(
 
     if rms_norm > 0.005 {
         let active_w = meter_w * rms_norm;
-        let low_end = meter_w * 0.72;
-        let mid_end = meter_w * 0.90;
-
-        let seg1_w = active_w.min(low_end);
-        if seg1_w > 0.5 {
+        if is_hc {
             rt.FillRectangle(
                 &d2d_rect(
                     meter_left,
                     meter_rect.top,
-                    meter_left + seg1_w,
+                    meter_left + active_w,
                     meter_rect.bottom,
                 ),
                 b.meter_low,
             );
-        }
-        if active_w > low_end {
-            let seg2_w = (active_w - low_end).min(mid_end - low_end);
-            if seg2_w > 0.5 {
+        } else {
+            let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
+            if let Ok(meter_grad) = create_linear_gradient_brush(
+                rt_ref,
+                D2D_POINT_2F {
+                    x: meter_left,
+                    y: meter_rect.top,
+                },
+                D2D_POINT_2F {
+                    x: meter_right,
+                    y: meter_rect.top,
+                },
+                &palette.meter_low,
+                &palette.meter_high,
+            ) {
                 rt.FillRectangle(
                     &d2d_rect(
-                        meter_left + low_end,
+                        meter_left,
                         meter_rect.top,
-                        meter_left + low_end + seg2_w,
+                        meter_left + active_w,
+                        meter_rect.bottom,
+                    ),
+                    &meter_grad,
+                );
+            } else {
+                rt.FillRectangle(
+                    &d2d_rect(
+                        meter_left,
+                        meter_rect.top,
+                        meter_left + active_w,
                         meter_rect.bottom,
                     ),
                     b.meter_mid,
-                );
-            }
-        }
-        if active_w > mid_end {
-            let seg3_w = active_w - mid_end;
-            if seg3_w > 0.5 {
-                rt.FillRectangle(
-                    &d2d_rect(
-                        meter_left + mid_end,
-                        meter_rect.top,
-                        meter_left + mid_end + seg3_w,
-                        meter_rect.bottom,
-                    ),
-                    b.meter_high,
                 );
             }
         }
@@ -1036,7 +1116,7 @@ unsafe fn draw_device_card(
     draw_text(
         rt,
         &db_str,
-        &formats.right_small,
+        &formats.mono_right,
         d2d_rect(meter_right + 6.0, row3_y, meter_right + 64.0, row3_y + 18.0),
         b.text_dim,
     );
@@ -1050,7 +1130,7 @@ unsafe fn draw_device_card(
     draw_text(
         rt,
         &telem_str,
-        &formats.right_small,
+        &formats.mono_right,
         d2d_rect(
             meter_right + 68.0,
             row3_y,
@@ -1187,7 +1267,7 @@ unsafe fn draw_slider(
     unity_mark: Option<f32>,
     enabled: bool,
     track: &ID2D1SolidColorBrush,
-    accent: &ID2D1SolidColorBrush,
+    accent: &ID2D1Brush,
     border: &ID2D1SolidColorBrush,
     thumb: &ID2D1SolidColorBrush,
 ) {
@@ -1318,27 +1398,29 @@ fn is_device_control(id: ControlId) -> bool {
 }
 
 unsafe fn create_text_formats(factory: &IDWriteFactory) -> windows::core::Result<TextFormats> {
-    let make = |size: f32, weight, halign| -> windows::core::Result<IDWriteTextFormat> {
-        let fmt = factory.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!("en-US"),
-        )?;
-        fmt.SetTextAlignment(halign)?;
-        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            delimiter: 0,
-            delimiterCount: 0,
+    let make_font =
+        |family, size: f32, weight, halign| -> windows::core::Result<IDWriteTextFormat> {
+            let fmt = factory.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-US"),
+            )?;
+            fmt.SetTextAlignment(halign)?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&trimming, None);
+            Ok(fmt)
         };
-        let _ = fmt.SetTrimming(&trimming, None);
-        Ok(fmt)
-    };
+    let make = |size: f32, weight, halign| make_font(w!("Segoe UI"), size, weight, halign);
 
     Ok(TextFormats {
         title: make(16.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -1367,7 +1449,110 @@ unsafe fn create_text_formats(factory: &IDWriteFactory) -> windows::core::Result
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?,
+        mono_small: make_font(
+            w!("Consolas"),
+            11.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?,
+        mono_right: make_font(
+            w!("Consolas"),
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?,
     })
+}
+
+unsafe fn draw_brand_emblem_vector(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    size: f32,
+    fg: &ID2D1SolidColorBrush,
+) {
+    let s = size / 26.0;
+    let src = D2D_POINT_2F {
+        x: x + 6.5 * s,
+        y: y + 13.0 * s,
+    };
+    let out_top = D2D_POINT_2F {
+        x: x + 18.0 * s,
+        y: y + 6.8 * s,
+    };
+    let out_mid = D2D_POINT_2F {
+        x: x + 19.2 * s,
+        y: y + 13.0 * s,
+    };
+    let out_bot = D2D_POINT_2F {
+        x: x + 18.0 * s,
+        y: y + 19.2 * s,
+    };
+    rt.DrawLine(src, out_top, fg, 1.8 * s, None);
+    rt.DrawLine(src, out_mid, fg, 1.8 * s, None);
+    rt.DrawLine(src, out_bot, fg, 1.8 * s, None);
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: src,
+            radiusX: 2.6 * s,
+            radiusY: 2.6 * s,
+        },
+        fg,
+    );
+    for (pt, r) in [(out_top, 1.9), (out_mid, 2.2), (out_bot, 1.9)] {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: pt,
+                radiusX: r * s,
+                radiusY: r * s,
+            },
+            fg,
+        );
+    }
+}
+
+unsafe fn create_linear_gradient_brush(
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    start: D2D_POINT_2F,
+    end: D2D_POINT_2F,
+    c0: &D2D1_COLOR_F,
+    c1: &D2D1_COLOR_F,
+) -> windows::core::Result<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: *c0,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: *c1,
+        },
+    ];
+    let collection: ID2D1GradientStopCollection =
+        rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: start,
+        endPoint: end,
+    };
+    type CreateLinearGradientBrushFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        *const core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT;
+    let vtable = Interface::vtable(rt) as *const _ as *const usize;
+    let f: CreateLinearGradientBrushFn = core::mem::transmute(*vtable.add(10));
+    let mut out = core::ptr::null_mut();
+    f(
+        rt.as_raw(),
+        &props,
+        core::ptr::null(),
+        collection.as_raw(),
+        &mut out,
+    )
+    .ok()?;
+    windows::core::Type::from_abi(out)
 }
 
 /// Invokes `ID2D1RenderTarget::CreateSolidColorBrush` via its fixed COM vtable slot (index 8)

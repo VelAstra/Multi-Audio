@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="assets/logo-banner.svg" alt="Multi-Audio — Simultaneous Multi-Device Windows Audio Router" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/VelAstra/Multi-Audio/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/VelAstra/Multi-Audio/ci.yml?branch=main&style=flat-square&color=FF6B1A&label=CI" alt="CI Status" /></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-FF6B1A?style=flat-square" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/Rust-windows--rs%20%2B%20Direct2D-E8530E?style=flat-square" alt="Rust + Direct2D" />
+  <img src="https://img.shields.io/badge/Binary-~0.6%20MB%20Portable%20.exe-FFB020?style=flat-square" alt="Binary Footprint" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-1C1916?style=flat-square" alt="GPL-3.0 License" /></a>
+</p>
+
 # Multi-Audio
 
 **Simultaneous multi-device Windows audio routing — built-in speakers, wired/USB/HDMI outputs, and 2+ concurrent Bluetooth audio devices in a single ~0.6 MB native `.exe`.**

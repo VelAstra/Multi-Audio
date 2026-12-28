@@ -43,6 +43,13 @@ VersionInfoProductVersion={#AppVersion}
 #ifexist "..\assets\multi-audio.ico"
 SetupIconFile=..\assets\multi-audio.ico
 #endif
+#ifexist "..\assets\installer-sidebar.bmp"
+WizardImageFile=..\assets\installer-sidebar.bmp
+WizardImageStretch=no
+#endif
+#ifexist "..\assets\installer-header.bmp"
+WizardSmallImageFile=..\assets\installer-header.bmp
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

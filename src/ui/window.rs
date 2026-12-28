@@ -10,7 +10,7 @@ use crate::ui::accessibility::{
 };
 use crate::ui::controls::{ActiveDrag, ControlId, UiState};
 use crate::ui::renderer::D2dRenderer;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{ThemeKind, ThemePalette};
 use crate::ui::tray::{
     load_app_window_icon, TrayAction, TrayManager, TrayMenuModel, WM_TRAY_CALLBACK,
 };
@@ -19,7 +19,8 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateFontW, DeleteObject, GetStockObject, InvalidateRect, ValidateRect,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH,
@@ -228,7 +229,9 @@ impl WindowApp {
         let start_minimized = self.cli_minimized || config.app_settings.start_minimized;
 
         if self.palette.borrow().is_none() {
-            *self.palette.borrow_mut() = Some(ThemePalette::detect());
+            let detected = ThemePalette::detect();
+            apply_titlebar_theme(self.hwnd, &detected);
+            *self.palette.borrow_mut() = Some(detected);
         }
 
         let engine = match audio_engine::start_engine(&config) {
@@ -1139,7 +1142,9 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
-            *app.palette.borrow_mut() = Some(ThemePalette::detect());
+            let detected = ThemePalette::detect();
+            apply_titlebar_theme(hwnd, &detected);
+            *app.palette.borrow_mut() = Some(detected);
             app.invalidate();
             LRESULT(0)
         }
@@ -1736,5 +1741,17 @@ unsafe extern "system" fn prompt_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn apply_titlebar_theme(hwnd: HWND, palette: &ThemePalette) {
+    let use_dark = BOOL::from(palette.kind == ThemeKind::Dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&use_dark as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
 }

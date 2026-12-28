@@ -64,6 +64,7 @@ Load the relevant skill before working in its domain:
 | `audio-qa-harness` | [`.agents/skills/audio-qa-harness/SKILL.md`](.agents/skills/audio-qa-harness/SKILL.md) | Speaker-less verification: synthetic sine/impulse/chirp generators, `±ppm` clock-drift & BT jitter simulation, underrun/THD+N assertions, `AUDCLNT_E_DEVICE_INVALIDATED` fault injection |
 | `windows-exe-packaging` | [`.agents/skills/windows-exe-packaging/SKILL.md`](.agents/skills/windows-exe-packaging/SKILL.md) | MSVC release LTO/strip build, `windows` subsystem, `rc.exe` icon & DPI/UAC manifest embedding, Inno Setup/WiX packaging, Authenticode `signtool.exe`, tray recovery checks |
 | `github-release-flow` | [`.agents/skills/github-release-flow/SKILL.md`](.agents/skills/github-release-flow/SKILL.md) | Pre-PR checklist, `windows-latest` CI gates, SemVer tagging, `CHANGELOG.md` release notes, `SHA256SUMS.txt` attestation, GitHub Release publishing |
+| `anti-slop-ui-design` | [`.agents/skills/anti-slop-ui-design/SKILL.md`](.agents/skills/anti-slop-ui-design/SKILL.md) | Tactile hardware aesthetic, warm obsidian/alabaster surfaces, molten-orange gradient accent rules, `Consolas` tabular telemetry, and brand mark consistency |
 
 ---
 
