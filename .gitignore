@@ -1,0 +1,54 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# MSVC / Visual Studio / Windows Build Artifacts
+.vs/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.res
+*.user
+*.suo
+*.sln.docstates
+/Debug/
+/Release/
+/x64/
+/Win32/
+
+# Packaging & Release Staging Outputs
+dist/
+out/
+artifacts/
+*.exe
+*.msi
+*.appx
+*.msix
+*.zip
+*.iss.bak
+SHA256SUMS.txt
+
+# OS & Editor Clutter
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+
+# Logs, Temp Files & Secrets
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.snk

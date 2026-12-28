@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  phase0-sanity:
+    name: Repository Sanity & Script/Skill Validation
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate directory structure, root files, LICENSE, PowerShell AST, and SKILL.md frontmatter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $requiredDirs = @(
+            "docs/prd",
+            "docs/architecture",
+            "docs/adr",
+            "docs/qa",
+            "docs/release",
+            "src",
+            "tests",
+            "scripts",
+            ".github/workflows"
+          )
+          foreach ($dir in $requiredDirs) {
+            if (-not (Test-Path -LiteralPath "$dir" -PathType Container)) {
+              throw "Missing required directory: $dir"
+            }
+          }
+
+          $requiredFiles = @(
+            ".gitignore",
+            "LICENSE",
+            "README.md",
+            "CONTRIBUTING.md",
+            "CHANGELOG.md",
+            "AGENTS.md"
+          )
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath "$file" -PathType Leaf)) {
+              throw "Missing required root file: $file"
+            }
+            if ((Get-Item -LiteralPath "$file").Length -eq 0) {
+              throw "Required root file is empty: $file"
+            }
+          }
+
+          $licenseText = Get-Content -LiteralPath "LICENSE" -Raw
+          if ($licenseText -notmatch "GNU GENERAL PUBLIC LICENSE" -or $licenseText -notmatch "Version 3") {
+            throw "LICENSE does not appear to be GPL-3.0"
+          }
+
+          # PowerShell AST validation on all scripts/*.ps1
+          $psScripts = Get-ChildItem -Path "scripts" -Filter "*.ps1" -File
+          if ($psScripts.Count -eq 0) {
+            throw "No PowerShell scripts found under scripts/"
+          }
+          foreach ($script in $psScripts) {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+              $msg = ($parseErrors | ForEach-Object { "$($script.Name):$($_.Extent.StartLineNumber): $($_.Message)" }) -join "`n"
+              throw "PowerShell syntax error(s):`n$msg"
+            }
+            Write-Host "[AST OK] $($script.Name)"
+          }
+
+          # Validate .agents/skills/*/SKILL.md YAML frontmatter
+          $expectedSkills = @(
+            "wasapi-audio-engine",
+            "audio-qa-harness",
+            "windows-exe-packaging",
+            "github-release-flow"
+          )
+          foreach ($skillName in $expectedSkills) {
+            $skillPath = ".agents/skills/$skillName/SKILL.md"
+            if (-not (Test-Path -LiteralPath "$skillPath" -PathType Leaf)) {
+              throw "Missing required skill file: $skillPath"
+            }
+            $raw = Get-Content -LiteralPath "$skillPath" -Raw
+            if ($raw -notmatch '(?s)^---\r?\n(.*?)\r?\n---') {
+              throw "Missing YAML frontmatter in $skillPath"
+            }
+            $fm = $Matches[1]
+            if ($fm -notmatch "(?m)^name:\s*$([regex]::Escape($skillName))\s*$") {
+              throw "Frontmatter 'name' does not match '$skillName' in $skillPath"
+            }
+            if ($fm -notmatch '(?m)^license:\s*GPL-3\.0\s*$') {
+              throw "Frontmatter 'license: GPL-3.0' missing in $skillPath"
+            }
+            if ($fm -notmatch '(?m)^\s+version:\s*"[0-9]+\.[0-9]+\.[0-9]+"\s*$') {
+              throw "Frontmatter metadata.version must be a quoted SemVer string (e.g., version: `"1.0.0`") in $skillPath"
+            }
+            if ($fm -match '(?ms)^description:\s*(.+?)(?=^\w+:|\z)') {
+              $desc = $Matches[1].Trim()
+              if ($desc.Length -eq 0 -or $desc.Length -gt 1024) {
+                throw "Frontmatter 'description' length ($($desc.Length)) invalid in $skillPath (must be 1..1024)"
+              }
+            } else {
+              throw "Frontmatter 'description' missing in $skillPath"
+            }
+            Write-Host "[SKILL OK] $skillName"
+          }
+
+          Write-Host "Phase-0 sanity checks passed."
+
+      - name: Run Phase-0 helper scripts
+        shell: pwsh
+        run: |
+          .\scripts\check-env.ps1
+          .\scripts\test.ps1
+          .\scripts\build.ps1
+          .\scripts\package.ps1
+
+  rust-build-and-test:
+    name: Rust Format, Clippy, Test & Release Build (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    if: hashFiles('Cargo.toml') != ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run fmt, clippy, and test gates
+        shell: pwsh
+        run: .\scripts\test.ps1
+
+      - name: Build release .exe
+        shell: pwsh
+        run: .\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc
