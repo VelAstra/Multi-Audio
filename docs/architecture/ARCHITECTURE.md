@@ -1,111 +1,351 @@
 # System Architecture — Multi-Audio
 
-## 1. Architectural Principles
+## 1. Module Boundaries & Dependency Rules
 
-Multi-Audio is structured as a strict separation between:
-1. **Real-Time Audio Threads** (`src/audio_engine/`): Deterministic, zero-allocation, lock-free WASAPI capture and per-sink render loops scheduled under Windows MMCSS (`AvSetMmThreadCharacteristicsW("Pro Audio")`).
-2. **Non-Real-Time Engine Control Thread** (`src/audio_engine/`): Owns COM device enumeration (`IMMDeviceEnumerator`), hot-plug callbacks (`IMMNotificationClient`), sink allocation/teardown, and configuration updates.
-3. **Core DSP & Lock-Free Primitives** (`src/core/`): Pre-allocated Single-Producer Single-Consumer (SPSC) ring buffers, delay lines, channel matrixing, gain ramping, and PI clock-drift adaptive resampler.
-4. **Native Win32 / Direct2D UI** (`src/ui/` & `src/app/`): Single-threaded STA UI loop hosting `Shell_NotifyIconW` tray integration and a hardware-accelerated Direct2D control surface.
+Multi-Audio enforces a strict layered crate-internal module DAG so pure DSP, lock-free queues, and domain state can be verified headlessly without Windows audio hardware, while COM/WASAPI and Win32/Direct2D remain cleanly isolated:
+
+```text
+  src/app/           (Entrypoint, single-instance IPC, config persistence, startup registry, bridge)
+     ├──► src/ui/    (STA Win32 message pump, Shell_NotifyIconW, Direct2D/DirectWrite, UIA/MSAA)
+     ├──► src/audio_engine/  (MTA COM control, WASAPI capture/render, MMCSS, IMMNotificationClient)
+     │       └──► src/core/
+     └──► src/core/  (Pure-Rust DSP, SPSC ring buffer, PI drift resampler, delay line, config/IPC types)
+             └──► ZERO Windows/COM dependencies! (Testable headlessly via cargo test)
+```
+
+### Strict Dependency Invariants
+1. **`src/core/` (Zero OS/COM Dependencies)**:
+   - Contains **no** `windows::*` imports, COM calls, or Win32 handles.
+   - Owns lock-free SPSC audio ring buffers, lock-free control command/retirement queues, channel matrixing, gain ramping, meter ballistics (RMS + peak hold), delay lines (`0–500 ms`), EWMA/PI clock-drift controller, windowed-sinc fractional resampler, soft-clipper/subnormal guards, abstract `CaptureSource`/`RenderSink` traits for `tests/audio_sim/`, and all shared UI <-> Engine IPC/persistence data types.
+2. **`src/audio_engine/`**:
+   - Depends only on `src/core/` and `windows` (WASAPI, COM MTA, MMCSS, FunctionDiscovery).
+   - Never imports `src/ui/` or `src/app/`.
+3. **`src/ui/`**:
+   - Depends only on `src/core/` and `windows` (Win32, Direct2D, DirectWrite, Shell, Registry, UIA/MSAA).
+   - Never holds WASAPI COM pointers or imports `src/audio_engine/`. Communicates exclusively via `EngineCommand` / `EngineEvent` channels and `Arc<SharedTelemetryTable>` atomic snapshots.
+4. **`src/app/`**:
+   - Binary entrypoint (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`), single-instance mutex/IPC, `config.json` load/save, Windows Startup registry helper, and wiring between `src/audio_engine/` and `src/ui/`.
 
 ---
 
-## 2. High-Level Pipeline Topology
+## 2. Thread Model & COM Apartment Isolation
+
+| Thread | COM Apartment | Scheduling Priority | Lifecycle & Responsibilities | Real-Time Safety Rules |
+|---|---|---|---|---|
+| **UI / Tray Thread** (`main`) | `COINIT_APARTMENTTHREADED` (STA) | Normal UI | Win32 message pump, `Shell_NotifyIconW` + `TaskbarCreated` recovery, Direct2D/DirectWrite rendering (~30–60 Hz meter timer when visible), keyboard/UIA accessibility, send `EngineCommand`, poll `EngineEvent` + atomics, persist `config.json`. | Never holds WASAPI COM objects; never blocks on audio loops. |
+| **Engine Control / Hot-Plug Thread** | `COINIT_MULTITHREADED` (MTA) | Normal | Owns `IMMDeviceEnumerator` and `IMMNotificationClient`, classifies A2DP/HFP/wired devices, allocates `SpscRingBuffer` + `DelayLine` + `Resampler` + `SinkAtomics` off-thread, activates `IAudioClient` for capture/render, posts `AddSink`/`RetireSink` to capture thread, reclaims retired sink memory, manages exponential-backoff reconnects. | Never runs sample loops; all heap alloc/free happens here. |
+| **Capture / Fan-Out Thread** | `COINIT_MULTITHREADED` (MTA) | MMCSS `"Pro Audio"` (`AvSetMmThreadCharacteristicsW`) | Captures system audio via `IAudioCaptureClient`, checks `AUDCLNT_BUFFERFLAGS_SILENT`, drains `ControlCommand` into fixed pre-allocated `MAX_SINKS = 16` slot table, writes `f32` stereo frames into each active sink's SPSC producer, updates master level atomics. | **Zero heap alloc/free, zero Mutex/RwLock, zero I/O/logging, zero panics, MXCSR FTZ+DAZ enabled.** |
+| **Per-Sink Render Thread** (1 per active sink) | `COINIT_MULTITHREADED` (MTA) | MMCSS `"Pro Audio"` (`AvSetMmThreadCharacteristicsW`) | Waits on `WaitForMultipleObjects([audio_event, stop_event], 200ms)`, reads from sink's dedicated SPSC consumer, runs delay line + EWMA/PI drift resampler + channel matrix + smooth gain/mute ramp + RMS/peak metering + soft-clip, fills `IAudioRenderClient`, handles `AUDCLNT_E_DEVICE_INVALIDATED` cleanly. | **Zero heap alloc/free, zero Mutex/RwLock, zero I/O/logging, zero panics, MXCSR FTZ+DAZ enabled.** |
+
+---
+
+## 3. High-Level Audio Pipeline Topology
 
 ```text
   [WASAPI Capture Thread (MTA, MMCSS "Pro Audio")]
     ├── Mode A (Win10 20348+ / Win11): Process Loopback
-    │     (AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS:
-    │      PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE on self PID)
-    └── Mode B (Legacy Fallback): Default Endpoint Loopback
-          (Self-Routing Feedback Guard: block sink == captured endpoint)
+    │     (ActivateAudioInterfaceAsync: VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+    │      PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE on own PID)
+    └── Mode B (Legacy Fallback < 20348): Default Endpoint Loopback
+          (AUDCLNT_STREAMFLAGS_LOOPBACK + Self-Routing Feedback Guard)
           │
-          ▼  (Captured f32 interleaved frames, silent flag checked)
-  [Capture Fan-Out (Zero-Alloc, Lock-Free Snapshot)]
-    ├──► [Pre-allocated SPSC Ring #1] ──► [Sink Thread #1: Built-in Speakers]
-    ├──► [Pre-allocated SPSC Ring #2] ──► [Sink Thread #2: HDMI / USB DAC]
-    ├──► [Pre-allocated SPSC Ring #3] ──► [Sink Thread #3: Bluetooth A2DP #1]
-    └──► [Pre-allocated SPSC Ring #4] ──► [Sink Thread #4: Bluetooth HFP/A2DP #2]
-                                              ▲
-  [Control / Hot-Plug Thread (MTA)] ──────────┘ (Lock-free command queue:
-    ├── IMMDeviceEnumerator / IMMNotificationClient   AddSink / RetireSink /
-    ├── Allocates & initializes new Sink + SPSC ring   SetGain / SetDelay)
-    └── Reclaims & frees retired Sink off-thread
+          ▼  (Sanitized f32 stereo frames; AUDCLNT_BUFFERFLAGS_SILENT -> 0.0)
+  [Capture Fan-Out (Fixed-Capacity Slot Array, MAX_SINKS = 16, Zero-Alloc)]
+    ├──► [SPSC Ring #1] ──► [Sink Thread #1: Built-in Speakers  (+delay ms)]
+    ├──► [SPSC Ring #2] ──► [Sink Thread #2: External USB/HDMI  (+delay ms)]
+    ├──► [SPSC Ring #3] ──► [Sink Thread #3: Bluetooth A2DP #1  (high jitter cushion)]
+    └──► [SPSC Ring #4] ──► [Sink Thread #4: Bluetooth A2DP #2  (high jitter cushion)]
+                                  ▲                        │
+  [Control Thread (MTA)] ─────────┘                        ▼ (Atomic Telemetry)
+    ├── IMMDeviceEnumerator / IMMNotificationClient   [UI Thread (STA, Direct2D)]
+    ├── Off-thread alloc & sink retirement reclamation  (Meters, Cards, Tray, Config)
+    └── Lock-free ControlCommand / RetiredSlot queues
 ```
 
 ---
 
-## 3. Core Invariants & Real-Time Audio Safety
+## 4. Audio Capture & Self-Routing Feedback-Loop Prevention
 
-### 3.1 Per-Sink SPSC Ring Buffers & Lock-Free Control Queue
-- **Never** share a `Mutex<Vec<Sink>>`, `RwLock`, or `CRITICAL_SECTION` between the capture/render threads and UI/control threads.
-- Each active output sink owns **one dedicated, pre-allocated SPSC lock-free ring buffer** (capture thread = sole producer, sink render thread = sole consumer) sized with headroom for Bluetooth jitter.
-- Sink additions and removals are coordinated through a **lock-free SPSC/MPSC control command queue**:
-  - The **control thread** allocates the `SpscRingBuffer`, initializes `IAudioClient` off-thread, and posts an `AddSink(SinkSlot)` command.
-  - The **capture thread** drains control commands at block boundaries using pre-sized fixed-capacity slots (zero heap allocation) and stops writing to retired slots on `RetireSink(id)` before returning ownership back to the control thread for deallocation.
-
-### 3.2 Zero-Panic FFI / COM Boundaries & Callback Hygiene
-- All COM / Win32 callbacks and MMCSS thread entrypoints **must not panic or unwind** across FFI boundaries (`catch_unwind` at thread boundaries where needed, error codes converted to typed status events).
-- Zero heap allocations (`Vec::push`, `Box::new`, `String`, `format!`), zero blocking I/O, and zero file/console logging on audio callbacks. Telemetry (peak meters, drift ppm, underrun counts) is published via `AtomicU32`/`AtomicU64` snapshots.
-
-### 3.3 `AUDCLNT_BUFFERFLAGS_SILENT` & Subnormal Float Handling
-- On capture: when `IAudioCaptureClient::GetBuffer` sets `AUDCLNT_BUFFERFLAGS_SILENT`, write explicit `0.0_f32` frames into downstream rings rather than reading uninitialized driver memory.
-- On render: when a sink is muted or its ring underruns, set `AUDCLNT_BUFFERFLAGS_SILENT` (or zero-fill buffer cleanly) and apply a short fade-out/fade-in ramp to prevent audible clicks.
-- Flush denormal/subnormal floats (`|x| < 1e-24` -> `0.0` or MXCSR FTZ/DAZ on dedicated audio threads) and clamp output samples (`[-1.0, 1.0]`) to protect DSP and hardware drivers from CPU spikes or harsh clipping.
+1. **Primary Capture Path — Process Loopback (`Windows 10 Build 20348+` / `Windows 11`)**:
+   - Invokes `ActivateAudioInterfaceAsync` targeting `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: GetCurrentProcessId(), ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE }`.
+   - Because `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` returns `E_NOTIMPL` from `IAudioClient::GetMixFormat()`, capture initialization passes an explicit `WAVEFORMATEXTENSIBLE` (`48_000 Hz, 2ch, IEEE_FLOAT`) directly to `IAudioClient::Initialize`.
+   - Because Windows' audio engine excludes all streams rendered by Multi-Audio's own process tree, Multi-Audio can safely route audio to **every** endpoint simultaneously, including the Windows default playback device, with zero echo or feedback loop.
+2. **Legacy Fallback Path — Default-Endpoint Loopback (`Windows 10 19041–19045` or capability fallback)**:
+   - Activates the default `eRender` (`eConsole` / `eMultimedia`) `IMMDevice` with `AUDCLNT_STREAMFLAGS_LOOPBACK`, reads its native `GetMixFormat()` (`44.1/48/96/192 kHz`, `i16/i24/i32/f32`, `1ch/2ch/5.1/7.1`), and normalizes frames zero-alloc to canonical `[f32; 2]` stereo prior to `CaptureFanOut`.
+   - **Mandatory Self-Routing Feedback Guard**:
+     - The engine records `captured_endpoint_id` (and `PKEY_AudioEndpoint_GUID`).
+     - Both the UI state and the engine's `EnableSink` validator **strictly forbid** activating `captured_endpoint_id` as a render sink, marking it `BlockedByFeedbackGuard`.
+     - If `IMMNotificationClient::OnDefaultDeviceChanged` switches the Windows default render device onto an active Multi-Audio sink while in Legacy Loopback mode, the control thread **immediately mutes/retires** that sink (or rebinds loopback if a safe non-loopback configuration exists) and notifies the UI (`CaptureModeStatus`) before feedback can build.
+3. **Capture Silence & Format Hygiene**:
+   - If `IAudioCaptureClient::GetBuffer` returns `AUDCLNT_BUFFERFLAGS_SILENT` or `ptr.is_null()`, never dereference driver memory; emit deterministic `0.0_f32` frames.
+   - Always call `ReleaseBuffer(num_frames)` even when a downstream sink ring is temporarily full (incrementing atomic `overrun_count` instead of stalling capture).
 
 ---
 
-## 4. WASAPI Capture, Loopback Feedback Guard & Rendering Baseline
+## 5. Multi-Device Clock Drift, Resampling & Bluetooth Sync Strategy
 
-### 4.1 Capture Strategy & Self-Routing Feedback Guard
-- **Primary (Windows 10 Build 20348+ / Windows 11)**: Activate `IAudioClient` via `ActivateAudioInterfaceAsync` with `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` and `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` targeting `GetCurrentProcessId()`. This allows Multi-Audio to output to *any* endpoint—including the Windows default endpoint—without echoing its own output.
-- **Fallback (Older Windows 10 Builds)**: Use shared-mode endpoint loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) on the default `eRender` endpoint. Because this mode captures everything rendered to that endpoint, Multi-Audio **enforces a mandatory Self-Routing Feedback Guard**: the captured endpoint ID is excluded/blocked from the sink routing list (with a clear UI explanation) to prevent runaway acoustic/digital feedback loops.
+### 5.1 Universal Shared-Mode Event-Driven Rendering
+- All render sinks use `IAudioClient::Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, buffer_duration, 0, mix_format, None)`.
+- `IAudioClient3` is **not** used as the baseline because it rejects `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` and fails on many Bluetooth A2DP/HFP and HDMI drivers.
 
-### 4.2 Universal `IAudioClient` Shared-Mode Event-Driven Rendering
-- Use **`IAudioClient` in shared mode with `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`** as the universal rendering baseline across built-in, USB, HDMI, and Bluetooth sinks.
-- **Why not `IAudioClient3` everywhere?** `IAudioClient3::InitializeSharedAudioStream` rejects `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` and fails on many consumer Bluetooth A2DP, HDMI, and USB class drivers that do not support reduced low-latency periods. `IAudioClient3` may be used only as an opt-in optimization when explicitly supported by the endpoint driver and matching mix format.
-- Always request `IAudioClient::GetMixFormat`, inspect the negotiated `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE`, and run software conversion when needed.
+### 5.2 Independent Crystal Clocks & EWMA/PI Drift Resampler
+- Built-in HDA codecs, USB DACs, HDMI displays, and Bluetooth controllers operate on independent oscillators (`±50 to ±500 ppm` skew).
+- Each sink thread tracks its SPSC ring buffer fill level (`fill_frames`) against `target_fill_frames`:
+  1. Compute normalized error: `err = (fill_frames - target_fill_frames) / target_fill_frames`.
+  2. Smooth `err` with a slow Exponentially Weighted Moving Average (`tau = 2.0 s`) so transient Windows scheduler jitter or Bluetooth packet bursts do not induce audible pitch wobble.
+  3. Update clamped PI integral state (`err_int = clamp(err_int + err * dt, -0.5, 0.5)`) and compute fractional ratio adjustment:
+     `adj = clamp(kp * err_ewma + ki * err_int, -0.005, 0.005)` (`±5000 ppm` max) with slew-rate limiting (`<= 50 ppm/s`).
+  4. Feed `effective_ratio = (src_rate / dst_rate) * (1.0 + adj)` into a **pure-Rust zero-allocation bandlimited windowed-sinc fractional resampler** (Kaiser-windowed sinc LUT + fixed `[f32; 2]` history ring, scaling lowpass cutoff by `min(1.0, 1.0 / ratio)` during downsampling such as `48 kHz -> 16 kHz` BT HFP or `96 kHz -> 44.1 kHz`) so mixed rates (`44.1 / 48 / 96 / 16 kHz`) and oscillator drift are resolved without aliasing in a single continuous pass.
 
----
+### 5.3 Channel Matrixing, Gain Ramping, Delay Lines & Output Safety
+- **Channel Matrix**:
+  - `1ch` Mono → `2ch` Stereo: `L = M, R = M`.
+  - `2ch` Stereo → `1ch` Mono (Bluetooth HFP): `M = 0.5 * (L + R)`.
+  - `5.1 / 7.1` → `2ch` Stereo (capture normalization): ITU-R BS.775 coefficients normalized against clipping.
+  - `2ch` Stereo → `5.1 / 7.1`: Front `FL = L, FR = R` (zeroed surround/center/LFE to preserve stereo imaging without artificial reverb).
+- **Per-Sink Delay Line (`0–500 ms`)**: Pre-allocated circular buffer (`MAX_DELAY_MS = 500` at source rate) with smooth linear crossfade when `delay_ms` is adjusted by the user so wired/built-in speakers can match slower Bluetooth A2DP headphones.
+- **Gain & Mute Smoothing**: Linear `10 ms` ramp on volume (`0.0–2.0`, i.e., `0%–200%`) and mute transitions; soft-clipping knee limiter (`[-1.0, 1.0]`) + `!is_finite()` and subnormal (`|x| < 1e-24 => 0.0`) guards before integer/float output conversion.
 
-## 5. Multi-Clock Drift, Resampling, Channel Mixing & Bluetooth Behavior
-
-### 5.1 Independent Hardware Clocks & Adaptive PI Resampling
-- Each physical DAC, HDMI display, and Bluetooth radio runs on its own crystal oscillator (`±50 to ±300 ppm` relative drift). Over 30 minutes, even `100 ppm` accumulates `180 ms` of drift—causing underruns or overflows.
-- Each sink thread runs an **adaptive Proportional-Integral (PI) clock-drift controller**:
-  - Measures ring-buffer fill level relative to a target setpoint (after smoothing jitter with an EWMA).
-  - Adjusts a fractional resampling ratio (`1.0 ± Δr`, clamped safely, e.g., `±0.5%`–`±2%`) fed to a high-quality windowed-sinc/polyphase resampler (e.g., `rubato`-style algorithm or deterministic linear/cubic/sinc kernel) so buffer fill stays centered without audible pitch wobble.
-
-### 5.2 Sample-Rate Conversion & Channel Upmix / Downmix
-- Perform deterministic channel matrixing before/after SRC:
-  - **Mono → Stereo**: Equal-power or `0.707` / `1.0` dual-mono replication depending on format convention.
-  - **Stereo → Mono (Bluetooth HFP)**: `0.5 * (L + R)` sum to prevent +6 dB clipping.
-  - **5.1 / 7.1 → Stereo**: ITU-R BS.775 downmix (`L' = L + 0.7071*C + 0.7071*Ls`, etc.) normalized against overload.
-  - **Stereo → Surround**: Front L/R pass-through with zeroed center/LFE/surround channels unless configured otherwise.
-
-### 5.3 Bluetooth A2DP Stereo vs HFP Mono/16 kHz & Concurrent BT Jitter
-- **Profile Detection**: Inspect endpoint properties (`PKEY_AudioEndpoint_FormFactor`, mix format channel count & sample rate):
-  - **A2DP (Stereo, 44.1 / 48 kHz)**: High quality, typical wireless transport latency `120–250 ms`, packetized jitter bursts.
-  - **HFP / Hands-Free (Mono, 8 / 16 kHz)**: Low-bandwidth voice profile triggered when a headset microphone is active; display an explicit badge/warning in UI and resample/downmix cleanly to 16 kHz mono without starving A2DP sinks.
-- **Concurrent Bluetooth Jitter Buffering**: When **2 or more Bluetooth sinks** share the host BT radio (ACL time-division scheduling), HCI packet bursts increase significantly. Multi-Audio automatically scales target ring buffer headroom and initial pre-roll (e.g., from ~40 ms wired baseline to ~80–120 ms for BT sinks, and higher when 2+ BT sinks are active) while preserving user-adjustable per-sink delay lines (`0–500 ms`) for A/V or multi-speaker alignment.
-
----
-
-## 6. Hot-Plug State Machine & COM Threading
-
-- **COM Apartment Isolation**:
-  - UI Thread: `COINIT_APARTMENTTHREADED` (STA) for Win32 `Shell_NotifyIconW`, Direct2D, and future file/shell dialogs.
-  - Engine Control & Audio Threads: `COINIT_MULTITHREADED` (MTA). Never pass raw `IAudioClient` pointers across threads without proper MTA ownership or marshaling.
-- **`IMMNotificationClient` Resilience**:
-  - Windows invokes `IMMNotificationClient` callbacks on system RPC/MTA threads. Callbacks must immediately push lightweight device-event messages onto the control thread's queue and return `S_OK`.
-  - On `AUDCLNT_E_DEVICE_INVALIDATED` or `OnDeviceStateChanged` (`!= DEVICE_STATE_ACTIVE`), only the affected sink transitions to `Retiring` -> `Disconnected` (with optional auto-reconnect when the device returns). All other active sinks continue rendering uninterrupted.
+### 5.4 Bluetooth A2DP vs. HFP & Concurrent 2+ BT Jitter Scaling
+- **Endpoint Classification**:
+  - `BluetoothA2dp`: Friendly name / form factor indicates wireless stereo (`2ch`, `44.1` or `48 kHz`). Baseline SPSC target fill: `80 ms` (pre-allocated capacity `480 ms`).
+  - `BluetoothHfp`: `"Hands-Free AG Audio"` or `1ch` `8/16 kHz` wireless headset endpoint. Surfaces `HfpQualityWarning` badge in UI and cleanly resamples/downmixes to mono without disrupting A2DP sinks (pre-allocated capacity `480 ms`).
+  - `WiredOrBuiltin` / `UsbOrHdmi`: Baseline SPSC target fill: `30 ms` (pre-allocated capacity `160 ms`).
+- **Concurrent 2+ Bluetooth Radio Contention**:
+  - When `active_bluetooth_sinks >= 2`, the host Bluetooth controller time-slices ACL packets across devices, increasing wakeup jitter.
+  - All Bluetooth SPSC rings (`rtrb::RingBuffer<[f32; 2]>`) are pre-allocated up front to the full `480 ms` capacity (`~192 KB` at `48 kHz` stereo `[f32; 2]`); when `active_bluetooth_sinks >= 2`, the control thread only updates `AtomicSinkTelemetry.target_fill_frames` (`80 ms -> 120–160 ms`) atomically so connecting a 2nd Bluetooth device never reallocates or glitches an already-active 1st Bluetooth sink.
 
 ---
 
-## 7. Footprint & Technology Stack Summary
+## 6. Explicit IPC, Internal API & Persistence Contracts
 
-Chosen stack: **Rust (`x86_64-pc-windows-msvc`) + `windows` (`windows-rs`) + Win32 / Direct2D + WASAPI**.
-- **Binary size**: ~1.5–3.5 MB (`opt-level = "z"` or `"s"`/`3` tuned for size+DSP, LTO, `strip = "symbols"`, `windows` subsystem).
-- **Idle RAM**: ~6–15 MB.
-- **Startup**: < 50 ms.
-See [`ADR-0001`](../adr/ADR-0001-tech-stack.md) for the full comparative matrix.
+### 6.1 Internal UI <-> Engine Contract (`src/core/types.rs`)
+Communication between STA UI (`src/ui/`) and MTA Engine (`src/audio_engine/`) uses a bounded non-blocking command channel (`UI -> EngineControl`), a bounded event channel (`EngineControl -> UI`), and a pre-allocated `Arc<SharedTelemetryTable>` (`Engine <-> UI` lock-free atomic reads/writes):
+
+```rust
+pub const MAX_SINKS: usize = 16;
+pub type EndpointId = String; // WASAPI IMMDevice::GetId() UTF-8 string
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceTransportKind {
+    BuiltInSpeakers,
+    WiredHeadphones,
+    UsbAudio,
+    HdmiDisplayPort,
+    BluetoothA2dp,
+    BluetoothHfp,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureModeStatus {
+    ProcessLoopbackActive { excluded_pid: u32 },
+    EndpointLoopbackFallback { captured_endpoint_hash: u64 },
+    Error { hresult: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkRuntimeState {
+    Inactive,
+    Starting,
+    ActiveStreaming,
+    Muted,
+    OfflineSaved,
+    Reconnecting { attempt: u32 },
+    BlockedByFeedbackGuard,
+    HfpQualityWarning,
+    DeviceError { hresult: i32 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SinkConfig {
+    pub endpoint_id: EndpointId,
+    pub display_name: String,
+    pub enabled: bool,
+    pub volume_percent: u16, // 0..=200 (100 = unity 0 dB)
+    pub muted: bool,
+    pub delay_ms: u16,       // 0..=500
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceDescriptor {
+    pub endpoint_id: EndpointId,
+    pub friendly_name: String,
+    pub transport: DeviceTransportKind,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub is_default_render: bool,
+    pub is_online: bool,
+    pub blocked_by_feedback_guard: bool,
+    pub telemetry_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    SetMasterMute(bool),
+    SetSinkEnabled { endpoint_id: EndpointId, enabled: bool },
+    SetSinkVolume { endpoint_id: EndpointId, volume_percent: u16 },
+    SetSinkMuted { endpoint_id: EndpointId, muted: bool },
+    SetSinkDelayMs { endpoint_id: EndpointId, delay_ms: u16 },
+    ApplyProfile(RoutingProfile),
+    RefreshDevices,
+    RetryCapture,
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    DevicesSnapshot {
+        capture_mode: CaptureModeStatus,
+        master_muted: bool,
+        devices: Vec<DeviceDescriptor>,
+    },
+    SinkStateChanged {
+        endpoint_id: EndpointId,
+        state: SinkRuntimeState,
+        telemetry_slot: Option<usize>,
+    },
+    CaptureHealthChanged(CaptureModeStatus),
+}
+
+// Lock-free atomic telemetry polled by UI on 30-60 Hz paint tick (when visible):
+pub struct SinkTelemetrySnapshot {
+    pub rms_db_x10: i16,     // -900..=0 (-90.0 dBFS to 0.0 dBFS)
+    pub peak_db_x10: i16,    // Decaying peak hold
+    pub drift_ppm_x10: i16,  // Current PI drift compensation in 0.1 ppm units
+    pub buffer_fill_pct: u8, // 0..=100
+    pub underruns: u32,
+    pub overruns: u32,
+    pub state: SinkRuntimeState,
+}
+
+pub struct SharedTelemetryTable {
+    pub slots: [AtomicSinkTelemetry; MAX_SINKS], // state packed in AtomicU64 + live params
+    pub master: AtomicMasterTelemetry,
+}
+```
+
+### 6.2 Single-Instance OS IPC Contract
+- On startup, `src/app/` creates a Windows named mutex: `Local\VelAstra.MultiAudio.Singleton`.
+- If `GetLastError() == ERROR_ALREADY_EXISTS`:
+  - Locate the existing hidden/visible window by registered class name `"VelAstra.MultiAudio.MainWindow"` via `FindWindowW`.
+  - Post registered window message `WM_MULTI_AUDIO_SHOW` (`RegisterWindowMessageW("VelAstra.MultiAudio.ShowWindow")`) — or `WM_COPYDATA` if future CLI args are forwarded — call `AllowSetForegroundWindow`, and exit with code `0` immediately (`< 5 ms`, zero duplicate tray icons or audio hooks).
+
+### 6.3 Configuration, Profiles & Startup Persistence Schema
+- **Storage Location**:
+  - Standard mode: `%APPDATA%\Multi-Audio\config.json`
+  - Portable mode: If a file named `portable.flag` exists adjacent to `Multi-Audio.exe`, read/write `./config.json` beside the executable.
+- **Atomic Writes**: Serialize to `config.json.tmp` in the same directory, flush, and atomically replace via `std::fs::rename` / `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` so sudden power loss never corrupts user presets.
+- **JSON Schema (`schema_version = 1`)**:
+  ```json
+  {
+    "schema_version": 1,
+    "master_muted": false,
+    "active_profile_id": "living-room-4dev",
+    "app_settings": {
+      "start_with_windows": false,
+      "minimize_to_tray_on_close": true,
+      "start_minimized": false
+    },
+    "profiles": [
+      {
+        "id": "living-room-4dev",
+        "name": "4-Device Living Room",
+        "sinks": [
+          {
+            "endpoint_id": "{0.0.0.00000000}.{...}",
+            "display_name": "Speakers (Realtek Audio)",
+            "enabled": true,
+            "volume_percent": 85,
+            "muted": false,
+            "delay_ms": 180
+          }
+        ]
+      }
+    ]
+  }
+  ```
+- **Offline Device Preservation**: If a `SinkConfig` in the active profile has an `endpoint_id` not currently present in `IMMDeviceEnumerator`, keep it in the UI list as `OfflineSaved` (never silently delete it from the user's preset) and auto-attach when `IMMNotificationClient` reports `DEVICE_STATE_ACTIVE`.
+- **Start with Windows**: Managed strictly via per-user registry key `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, value name `"Multi-Audio"`, value data `"\"C:\Path\To\Multi-Audio.exe\" --minimized"`. Toggling off deletes the value cleanly.
+
+### 6.4 Binary Artifact Naming Harmonization
+- User-facing portable executable name: **`Multi-Audio.exe`** (`Cargo.toml` sets `[[bin]] name = "Multi-Audio"` so `cargo build --release --target x86_64-pc-windows-msvc` emits `target\x86_64-pc-windows-msvc\release\Multi-Audio.exe`).
+- Release packaging (`scripts/package.ps1` and `.github/workflows/release.yml`) stages:
+  - `dist/Multi-Audio.exe` (and versioned `dist/Multi-Audio-vX.Y.Z-win64-portable.exe`)
+  - `dist/Multi-Audio-vX.Y.Z-win64-setup.exe` (Inno Setup 6 installer)
+  - `dist/SHA256SUMS.txt` + `LICENSE` + `README.md`
+
+---
+
+## 7. UI Wireframes, State Machine & Accessibility Contract
+
+### 7.1 Main Control Window (Win32 + Direct2D/DirectWrite, Per-Monitor V2 DPI)
+```text
++-------------------------------------------------------------------------+
+| [Icon] Multi-Audio                     [Master Mute: OFF] [Hide] [Close]|
++-------------------------------------------------------------------------+
+| Capture: Process Loopback (Win11/20348+, Self-Excluded)   CPU:0.8% RAM:11|
+| Profile: [ 4-Device Living Room v ]  [Save] [New] [Delete]              |
++-------------------------------------------------------------------------+
+| ACTIVE & SAVED OUTPUT DEVICES (4 active · 2 Bluetooth radio cushion)    |
+|                                                                         |
+| +---------------------------------------------------------------------+ |
+| | [x] [SPK] Speakers (Realtek(R) Audio)           48kHz 2ch [ACTIVE]  | |
+| |     Vol: [========|---] 85%   [Mute]   Delay: [ 180 ms ] [-][+]     | |
+| |     Lvl: [||||||||||||||......^   ] -12.4 dB             +12 ppm    | |
+| +---------------------------------------------------------------------+ |
+| | [x] [USB] USB-C / HDMI External Speaker         48kHz 2ch [ACTIVE]  | |
+| |     Vol: [==========|-] 100%  [Mute]   Delay: [ 180 ms ] [-][+]     | |
+| |     Lvl: [|||||||||||||||.....^   ] -10.1 dB              -4 ppm    | |
+| +---------------------------------------------------------------------+ |
+| | [x] [BT ] WH-1000XM5 (Stereo) [A2DP]            44.1k 2ch [ACTIVE]  | |
+| |     Vol: [==========|-] 100%  [Mute]   Delay: [   0 ms ] [-][+]     | |
+| |     Lvl: [|||||||||||||||.....^   ] -10.1 dB             +85 ppm    | |
+| +---------------------------------------------------------------------+ |
+| | [x] [BT ] AirPods Pro (Stereo) [A2DP]           48kHz 2ch [ACTIVE]  | |
+| |     Vol: [============] 120%  [Mute]   Delay: [  15 ms ] [-][+]     | |
+| |     Lvl: [||||||||||||||||....^   ]  -8.5 dB            -110 ppm    | |
+| +---------------------------------------------------------------------+ |
+| | [ ] [BT ] Bose QC (Hands-Free AG) [HFP 16kHz]   [!] HFP MONO MODE   | |
+| +---------------------------------------------------------------------+ |
+|                                                                         |
+| [ ] Start with Windows (--minimized)   [x] Minimize to tray on close    |
++-------------------------------------------------------------------------+
+```
+
+### 7.2 System Tray Context Menu (`Shell_NotifyIconW`)
+```text
++--------------------------------------+
+| Open Multi-Audio                     |
+|--------------------------------------|
+| [ ] Master Mute                      |
+|--------------------------------------|
+| Profiles >                           |
+|   (*) 4-Device Living Room           |
+|   ( ) Dual Headphones                |
+| Devices >                            |
+|   [x] Speakers (Realtek Audio)       |
+|   [x] USB-C / HDMI External Speaker  |
+|   [x] WH-1000XM5 (Stereo)            |
+|   [x] AirPods Pro (Stereo)           |
+|--------------------------------------|
+| Exit Multi-Audio                     |
++--------------------------------------+
+```
+
+### 7.3 Device Card UI State Machine
+Every device row renders one deterministic state badge and interactive affordance:
+1. **`ActiveStreaming`**: Green badge; enable checked; live RMS + decaying peak-hold meter animated at 30–60 Hz; drift ppm subtle indicator.
+2. **`Muted`**: Amber/gray badge (`MUTED`); volume slider preserved; meter silenced; `AUDCLNT_BUFFERFLAGS_SILENT` active.
+3. **`OfflineSaved`**: Dashed/dimmed row (`OFFLINE - SAVED IN PROFILE`); retains saved volume/delay; auto-transitions to `ActiveStreaming` when device reconnects; includes `[Remove from preset]` button.
+4. **`Reconnecting`**: Spinner/status (`RECONNECTING...`); exponential backoff active after `AUDCLNT_E_DEVICE_INVALIDATED`; peer sinks unaffected.
+5. **`BlockedByFeedbackGuard`**: Disabled toggle + warning badge (`BLOCKED: DEFAULT LOOPBACK SOURCE`); tooltip explains legacy fallback loopback cannot route to itself to avoid feedback.
+6. **`HfpQualityWarning`**: Notice badge (`HFP 16kHz MONO — MIC ACTIVE`); functional mono routing with warning that Windows switched the headset out of A2DP stereo.
+7. **`EmptyNoDevices`**: Empty-state banner when Windows reports zero active `eRender` devices (`"No active audio playback devices detected. Connect speakers or headphones."`).
+8. **`CaptureError`**: Top-level alert banner with HRESULT summary and `[Retry Capture]` button if Windows Audio Service (`Audiosrv`) restarts or capture initialization fails.
+
+### 7.4 Accessibility & Display Contract
+- **Keyboard Navigation**: Full `Tab` / `Shift+Tab` traversal across Master Mute -> Profile selector -> each Device Card (Enable checkbox -> Volume slider -> Mute button -> Delay `-`/`+`/numeric input) -> Settings checkboxes. `Left`/`Right` arrows adjust sliders by `1%` (`1 ms`), `PageUp`/`PageDown` by `10%` (`10 ms`); `Space`/`Enter` toggles buttons/checkboxes; `Ctrl+M` toggles Master Mute; `Esc` hides window to tray.
+- **Visible Focus Rings**: 2px high-contrast keyboard focus outline drawn in Direct2D whenever focus moves via keyboard.
+- **High Contrast Support**: Query `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` and handle `WM_THEMECHANGED` / `WM_SYSCOLORCHANGE` to switch Direct2D brushes automatically to Windows `COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`, and `COLOR_GRAYTEXT`.
+- **Screen Reader Support (UIA / MSAA)**: Expose `IRawElementProviderSimple` / `IAccessible` names, roles, toggle states, and range values (e.g., `"WH-1000XM5 Stereo Volume, Slider, 100%"`, `"Speakers Realtek Delay Offset, 180 milliseconds"`) so Narrator and NVDA announce every custom Direct2D control accurately.
