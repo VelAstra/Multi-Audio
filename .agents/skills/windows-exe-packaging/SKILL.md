@@ -25,43 +25,43 @@ Target: Portable `.exe` **~1.5–3.5 MB** (`< 5 MB` hard ceiling), zero external
 ```toml
 [profile.release]
 opt-level = "s"          # Or 3; benchmark binary size vs DSP throughput
-lto = "thin"             # Or "fat" for maximum dead-code/COM vtable stripping
+lto = "fat"              # Maximum dead-code/COM vtable stripping
 codegen-units = 1
 panic = "abort"          # Eliminates unwinding tables; pairs with zero-panic audio callbacks
 strip = "symbols"
 ```
-- **Windows GUI Subsystem**: Mark `src/main.rs` with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so launching `MultiAudio.exe` from Explorer or Startup never flashes a console host window.
+- **Windows GUI Subsystem**: Mark `src/main.rs` with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so launching `Multi-Audio.exe` from Explorer or Startup never flashes a console host window.
 - **Target Triple**: Always build explicitly for `--target x86_64-pc-windows-msvc`.
 - **CRT Linking**: Dynamic UCRT (`ucrtbase.dll`, built into Windows 10/11) keeps the `.exe` smallest with zero redistributable dependency; avoid pulling heavy C++ runtimes or OpenSSL.
 
 ## 2. Windows Resources: Icon, Version Info & Application Manifest
 
-Embed native Win32 resources at compile time via `build.rs` (`winresource` / `embed-resource` with Windows SDK `rc.exe`):
+Embed native Win32 resources at compile time via `build.rs` (`winresource` with Windows SDK `rc.exe`):
 1. **Multi-Resolution `.ico`**: Include `16x16`, `24x24`, `32x32`, `48x48`, and `256x256` (PNG-compressed) layers for crisp tray icons, Alt+Tab, and Explorer scaling.
 2. **Application Manifest (`app.manifest`)**:
    - `<requestedExecutionLevel level="asInvoker" uiAccess="false" />` — never request UAC elevation (`requireAdministrator`) for an audio tray utility.
    - `<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>` — crisp Win32/Direct2D rendering across mixed-DPI multi-monitor setups.
    - `<supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>` — Windows 10 / 11 compatibility GUID.
    - `<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>`.
-3. **Version Resource (`VS_VERSION_INFO`)**: Populate `FileVersion`, `ProductVersion`, `ProductName = "Multi-Audio"`, `LegalCopyright = "GPL-3.0"`, and `OriginalFilename = "MultiAudio.exe"` so Task Manager and SmartScreen reputation inspect clean metadata.
+3. **Version Resource (`VS_VERSION_INFO`)**: Populate `FileVersion`, `ProductVersion`, `ProductName = "Multi-Audio"`, `LegalCopyright = "GPL-3.0"`, and `OriginalFilename = "Multi-Audio.exe"` so Task Manager and SmartScreen reputation inspect clean metadata.
 
 ## 3. Distribution Formats: Portable `.exe` vs. Installer
 
 | Artifact Type | Tooling | When to Produce | Notes |
 |---|---|---|---|
-| **Portable `.exe` (`MultiAudio-vX.Y.Z-win64-portable.exe`)** | `cargo build --release` | Every release | Single self-contained executable; store config in `%APPDATA%\MultiAudio\` (or adjacent `portable.flag` if opted in) |
-| **Installer (`MultiAudio-vX.Y.Z-win64-setup.exe` / `.msi`)** | Inno Setup 6 (`ISCC.exe`) or WiX v4/v5 (`wix`) | Releases where Start Menu / optional Launch-at-Login registry entry / uninstaller is desired | Observed local audit: neither Inno Setup nor WiX is installed locally yet; CI or user-approved local install handles installer compilation |
+| **Portable `.exe` (`Multi-Audio.exe` / `Multi-Audio-vX.Y.Z-win64-portable.exe`)** | `cargo build --release` + `scripts/package.ps1` | Every release | Single self-contained executable; stores config in `%APPDATA%\Multi-Audio\config.json` (or adjacent `config.json` when `portable.flag` is present) |
+| **Installer (`Multi-Audio-vX.Y.Z-win64-setup.exe`)** | Inno Setup 6 (`ISCC.exe /DAppVersion=X.Y.Z installer\multi-audio.iss`) | Releases where Start Menu / optional Launch-at-Login registry entry / uninstaller is desired | `scripts/package.ps1` builds the installer automatically when `ISCC.exe` is present and logs a clean skip notice (exit `0`) when absent |
 
 ## 4. Authenticode Code Signing Readiness (`signtool.exe`)
 
 Windows SDK `10.0.26100.0` `signtool.exe` is available locally. Never commit `.pfx`/`.p12` certificates or passwords to git.
-- Read signing parameters strictly from environment variables / CI secrets (`SIGNING_CERT_PATH` or base64 secret decoded to temp memory/runner path, `SIGNING_CERT_PASSWORD`, `TIMESTAMP_URL`).
-- Sign **both** the standalone portable `.exe` and any installer `.exe`/`.msi` using SHA-256 + RFC 3161 timestamping:
+- Read signing parameters strictly from environment variables / CI secrets (`CODESIGN_PFX_BASE64`, `CODESIGN_PASSWORD`, `TIMESTAMP_URL`) or `-CertThumbprint` / `-CertPfxPath` parameters to `scripts/package.ps1`.
+- Sign **all** staged `.exe` artifacts (`Multi-Audio.exe`, `Multi-Audio-vX.Y.Z-win64-portable.exe`, and `Multi-Audio-vX.Y.Z-win64-setup.exe`) using SHA-256 + RFC 3161 timestamping:
   ```powershell
   signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "$env:SIGNING_CERT_PATH" /p "$env:SIGNING_CERT_PASSWORD" "$ArtifactPath"
   signtool.exe verify /pa /v "$ArtifactPath"
   ```
-- When signing credentials are absent (local unsigned dev builds or unsigned PR builds), skip signing explicitly with a clear warning and still emit `SHA256SUMS.txt`.
+- When signing credentials are absent (local unsigned dev builds or unsigned PR builds), skip signing explicitly with a clear warning and still emit `SHA256SUMS.txt` covering all staged `.exe` files.
 
 ## 5. Clean Startup & System Tray Verification Checklist
 

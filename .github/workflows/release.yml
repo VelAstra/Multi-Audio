@@ -35,6 +35,15 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
+      - name: Cache Cargo registry & target
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Inno Setup 6 (for Windows installer)
+        if: steps.check_cargo.outputs.has_cargo == 'true' && hashFiles('installer/multi-audio.iss') != ''
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
       - name: Run tests & lint gates
         if: steps.check_cargo.outputs.has_cargo == 'true'
         shell: pwsh
@@ -45,43 +54,41 @@ jobs:
         shell: pwsh
         run: .\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc
 
-      - name: Stage portable artifacts & SHA256SUMS.txt
+      - name: Stage portable & installer artifacts, optional Authenticode sign, and SHA256SUMS.txt
         if: steps.check_cargo.outputs.has_cargo == 'true'
-        shell: pwsh
-        run: .\scripts\package.ps1 -Target x86_64-pc-windows-msvc
-
-      - name: Optional Authenticode signing (when CODESIGN_PFX_BASE64 is configured)
-        if: steps.check_cargo.outputs.has_cargo == 'true' && env.CODESIGN_PFX_BASE64 != ''
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
           CODESIGN_PASSWORD: ${{ secrets.CODESIGN_PASSWORD }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $pfxPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "codesign.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
-          try {
-            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse |
-              Where-Object { $_.FullName -like "*\x64\signtool.exe" } | Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw "signtool.exe not found" }
-            & "$($signtool.FullName)" sign /f "$pfxPath" /p "$env:CODESIGN_PASSWORD" /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 "dist\multi-audio.exe"
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
-            $hash = Get-FileHash -LiteralPath "dist\multi-audio.exe" -Algorithm SHA256
-            "$($hash.Hash.ToLowerInvariant()) *multi-audio.exe" | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding UTF8
-          } finally {
-            Remove-Item -LiteralPath "$pfxPath" -Force -ErrorAction SilentlyContinue
+          if (-not [string]::IsNullOrWhiteSpace($env:CODESIGN_PFX_BASE64)) {
+            $pfxPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
+            try {
+              .\scripts\package.ps1 -Target x86_64-pc-windows-msvc -CertPfxPath $pfxPath -CertPassword $env:CODESIGN_PASSWORD
+            } finally {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            .\scripts\package.ps1 -Target x86_64-pc-windows-msvc
           }
 
-      - name: Optional Inno Setup installer (when installer/multi-audio.iss exists)
+      - name: Verify packaged footprint & SHA256SUMS.txt
         if: steps.check_cargo.outputs.has_cargo == 'true'
         shell: pwsh
         run: |
-          if (Test-Path -LiteralPath "installer\multi-audio.iss") {
-            choco install innosetup -y --no-progress
-            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "installer\multi-audio.iss"
-          } else {
-            Write-Host "No installer/multi-audio.iss template yet; shipping portable .exe + SHA256SUMS.txt."
+          $ErrorActionPreference = "Stop"
+          $exe = Get-Item -LiteralPath "dist\Multi-Audio.exe"
+          $maxBytes = 5 * 1024 * 1024
+          if ($exe.Length -ge $maxBytes) {
+            throw "dist\Multi-Audio.exe exceeds 5 MB ceiling ($($exe.Length) bytes)"
           }
+          if (-not (Test-Path -LiteralPath "dist\SHA256SUMS.txt")) {
+            throw "Missing dist\SHA256SUMS.txt"
+          }
+          Write-Host "Verified dist\Multi-Audio.exe size: $($exe.Length) bytes"
+          Get-Content -LiteralPath "dist\SHA256SUMS.txt"
 
       - name: Upload workflow artifacts
         if: steps.check_cargo.outputs.has_cargo == 'true'
@@ -95,7 +102,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/multi-audio.exe
+            dist/Multi-Audio.exe
+            dist/Multi-Audio-v*-win64-portable.exe
+            dist/Multi-Audio-v*-win64-setup.exe
             dist/SHA256SUMS.txt
             dist/LICENSE
+            dist/README.md
           generate_release_notes: true

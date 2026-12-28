@@ -114,16 +114,18 @@ jobs:
 
           Write-Host "Phase-0 sanity checks passed."
 
-      - name: Run Phase-0 helper scripts
+      - name: Run environment audit & Phase-0 helper scripts
         shell: pwsh
         run: |
           .\scripts\check-env.ps1
-          .\scripts\test.ps1
-          .\scripts\build.ps1
-          .\scripts\package.ps1
+          if (-not (Test-Path -LiteralPath "Cargo.toml")) {
+            .\scripts\test.ps1
+            .\scripts\build.ps1
+            .\scripts\package.ps1
+          }
 
   rust-build-and-test:
-    name: Rust Format, Clippy, Test & Release Build (x86_64-pc-windows-msvc)
+    name: Rust Format, Clippy, Test, Package & Footprint Gate (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     if: hashFiles('Cargo.toml') != ''
     steps:
@@ -146,3 +148,18 @@ jobs:
       - name: Build release .exe
         shell: pwsh
         run: .\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc
+
+      - name: Stage portable Multi-Audio.exe & verify < 5 MB footprint
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\scripts\package.ps1 -Target x86_64-pc-windows-msvc
+          $exe = Get-Item -LiteralPath "dist\Multi-Audio.exe"
+          $maxBytes = 5 * 1024 * 1024
+          if ($exe.Length -ge $maxBytes) {
+            throw "dist\Multi-Audio.exe exceeds 5 MB ceiling ($($exe.Length) bytes)"
+          }
+          if (-not (Test-Path -LiteralPath "dist\SHA256SUMS.txt")) {
+            throw "Missing dist\SHA256SUMS.txt"
+          }
+          Write-Host "Verified dist\Multi-Audio.exe size: $($exe.Length) bytes (< 5 MB)"

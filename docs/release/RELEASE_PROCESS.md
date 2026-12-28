@@ -11,35 +11,38 @@ Multi-Audio follows **Semantic Versioning 2.0.0** (`vMAJOR.MINOR.PATCH`, e.g., `
 
 ## 2. Release Binary Engineering (`x86_64-pc-windows-msvc`)
 
-Target profile requirements for Phase 1+ `Cargo.toml` and `build.rs`:
+Target profile requirements in `Cargo.toml` and `build.rs`:
 - **Profile**:
-  - `lto = "fat"` (or `"thin"`), `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`.
+  - `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`.
   - Target `.exe` size: **< 5 MB** (expected ~1.5 – 3.5 MB).
-- **Subsystem**: `#![windows_subsystem = "windows"]` in release builds so launching `multi-audio.exe` from Explorer or Startup never flashes a console window.
-- **Win32 Resource Embedding (`rc.exe` via Windows SDK `10.0.26100.0`)**:
-  - Multi-resolution application icon (`.ico`: 16, 24, 32, 48, 256 px).
-  - Version resource (`VERSIONINFO`) synchronized with `Cargo.toml` version and `GPL-3.0` metadata.
+- **Subsystem**: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in release builds so launching `Multi-Audio.exe` from Explorer or Startup never flashes a console window.
+- **Win32 Resource Embedding (`rc.exe` via `winresource` + Windows SDK `10.0.26100.0`)**:
+  - Multi-resolution application icon (`assets/multi-audio.ico`: 16, 24, 32, 48, 256 px).
+  - Version resource (`VERSIONINFO`) synchronized with `Cargo.toml` version and `GPL-3.0` metadata (`OriginalFilename = "Multi-Audio.exe"`).
   - Application manifest declaring **Per-Monitor V2 DPI Awareness** (`dpiAwareness: PerMonitorV2`), **Common Controls v6**, and **`asInvoker`** execution level (no UAC elevation required).
 
 ---
 
 ## 3. Distribution Artifacts
 
-1. **Portable Binary (`multi-audio-vX.Y.Z-win64-portable.exe` / `.zip`)**:
+`scripts/package.ps1` reads the version from `Cargo.toml` and stages all release deliverables into `dist/`:
+
+1. **Portable Binary (`Multi-Audio.exe` + `Multi-Audio-vX.Y.Z-win64-portable.exe`)**:
    - Single zero-dependency executable + `LICENSE` (GPL-3.0) + `README.md`.
-   - Stores user settings in `%APPDATA%\Multi-Audio\` (or adjacent config if portable flag is enabled).
-2. **Windows Installer (Phase 2+)**:
-   - **Recommended**: **Inno Setup 6** (`ISCC.exe`) for lightweight `.exe` setup with optional Start Menu shortcut and "Launch at Windows startup" toggle; *or* **WiX Toolset v4/v5** for enterprise `.msi`.
-   - Note: Neither Inno Setup nor WiX is installed locally in Phase 0; CI (`windows-latest`) or user-approved installation will provide them in Phase 2.
+   - Stores user settings in `%APPDATA%\Multi-Audio\config.json` (or adjacent `config.json` when `portable.flag` is present next to the executable).
+2. **Windows Installer (`Multi-Audio-vX.Y.Z-win64-setup.exe`)**:
+   - Built via **Inno Setup 6** (`ISCC.exe /DAppVersion=X.Y.Z installer\multi-audio.iss`).
+   - Defaults to per-user `%LOCALAPPDATA%\Programs\Multi-Audio` (`PrivilegesRequired=lowest`, with `PrivilegesRequiredOverridesAllowed=dialog` for optional system-wide installation), creates Start Menu shortcuts, an optional Desktop shortcut, and an optional "Start Multi-Audio when Windows signs in" `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry (cleanly removed on uninstall).
+   - `scripts/package.ps1` compiles the installer automatically whenever `ISCC.exe` is installed (both locally and on `windows-latest` CI runners) and logs a clear skip notice (exit `0`) when `ISCC.exe` is absent.
 3. **Integrity Checksums (`SHA256SUMS.txt`)**:
-   - Generated automatically for all release artifacts via PowerShell `Get-FileHash -Algorithm SHA256`.
+   - Generated automatically for all staged `.exe` artifacts (`Multi-Audio.exe`, `Multi-Audio-vX.Y.Z-win64-portable.exe`, and `Multi-Audio-vX.Y.Z-win64-setup.exe` when built) via PowerShell `Get-FileHash -Algorithm SHA256`.
 
 ---
 
 ## 4. Authenticode Code Signing Readiness
 
 - Windows SDK `signtool.exe` (`10.0.26100.0`) is available locally.
-- Release scripts and `.github/workflows/release.yml` support optional Authenticode signing when certificate secrets (`CODESIGN_PFX_BASE64` + `CODESIGN_PASSWORD` or cloud HSM/Trusted Signing) are configured, always using RFC 3161 timestamping (`http://timestamp.digicert.com`).
+- `scripts/package.ps1` (via `-CertThumbprint` or `-CertPfxPath` / `-CertPassword`) and `.github/workflows/release.yml` (via `CODESIGN_PFX_BASE64` + `CODESIGN_PASSWORD`) support optional Authenticode signing across both the portable `.exe` and setup installer `.exe`, always using SHA-256 + RFC 3161 timestamping (`http://timestamp.digicert.com`).
 - Unsigned builds must still clearly document SmartScreen behavior and ship `SHA256SUMS.txt`.
 
 ---
@@ -51,4 +54,4 @@ Target profile requirements for Phase 1+ `Cargo.toml` and `build.rs`:
   1. Ensure `scripts/test.ps1`, `scripts/build.ps1`, and `scripts/package.ps1` pass cleanly.
   2. Update `CHANGELOG.md` and commit with `chore(release): prepare vX.Y.Z`.
   3. After explicit user approval, push `main` and annotated tag `vX.Y.Z` to `origin` (`VelAstra/Multi-Audio`).
-  4. Verify `.github/workflows/release.yml` builds and attaches `.exe`, `SHA256SUMS.txt`, and GPL-3.0 source/license compliance notices.
+  4. Verify `.github/workflows/release.yml` builds and attaches `Multi-Audio.exe`, `Multi-Audio-vX.Y.Z-win64-portable.exe`, `Multi-Audio-vX.Y.Z-win64-setup.exe`, `SHA256SUMS.txt`, `LICENSE`, and `README.md`.
