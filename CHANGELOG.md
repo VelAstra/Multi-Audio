@@ -7,17 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
 ### Added
-- Repository foundation bootstrap aligned with `origin/main` (`GPL-3.0` license preserved).
-- Root engineering documentation (`README.md`, `CONTRIBUTING.md`, `.gitignore`, `AGENTS.md`).
-- Product & technical documentation under `docs/`:
-  - Product Requirements Document (`docs/prd/PRD.md`)
-  - System Architecture & WASAPI multi-sink design (`docs/architecture/ARCHITECTURE.md`)
-  - Verified Windows Toolchain, Plugin & Skill Audit (`docs/architecture/TOOLCHAIN_AUDIT.md`)
-  - Architecture Decision Records (`ADR-0001` tech stack, `ADR-0002` GPL-3.0 license, `ADR-0003` real-time audio pipeline)
-  - QA & Speaker-less Audio Simulation Strategy (`docs/qa/TEST_STRATEGY.md`)
-  - Windows Release & Packaging Process (`docs/release/RELEASE_PROCESS.md`)
-- Placeholder directory structure for `src/` (`app`, `audio_engine`, `core`, `ui`) and `tests/` (`unit`, `integration`, `audio_sim`).
-- PowerShell helper scripts (`check-env.ps1`, `build.ps1`, `test.ps1`, `package.ps1`) with Phase-0 safety guards.
-- GitHub Actions workflow templates (`ci.yml`, `release.yml`) for `windows-latest`.
-- Antigravity engineering rules (`.agents/rules/`) and domain-specific skills (`.agents/skills/`).
+
+- **Core Audio DSP & Lock-Free Pipeline (`src/core/`)** — zero Windows/COM dependencies:
+  - `types`: Shared UI/Engine command & event contracts (`EngineCommand`, `EngineEvent`), `MAX_SINKS = 16` pre-allocated `SharedTelemetryTable` atomics (`AtomicSinkTelemetry`, `AtomicMasterTelemetry`), `DeviceTransportKind` jitter/capacity policies (`30 ms` / `160 ms` wired; `80 ms` → `140 ms` / `480 ms` Bluetooth), `SinkRuntimeState`, and `AppConfig` / `RoutingProfile` / `SinkConfig` schemas.
+  - `dsp`: Zero-allocation channel matrixing (`1ch`/`2ch`/`5.1`/`7.1`), `10 ms` anti-zipper `GainRamp`, `0–500 ms` crossfaded `DelayLine`, `MeterBallistics` (RMS + decaying peak-hold), subnormal/NaN/Inf sanitization, and soft-clipping knee protection.
+  - `resampler`: Slow EWMA/PI `DriftPiController` (`±5000 ppm` clamp, slew-rate limited) and pure-Rust bandlimited Kaiser-windowed sinc `WindowedSincResampler` supporting mixed rates (`8 / 16 / 44.1 / 48 / 96 / 192 kHz`).
+  - `pipeline`: Lock-free SPSC `CaptureFanOut` + `SinkDspProcessor` + `CaptureSource` / `RenderSink` simulation traits.
+  - `guard`: Legacy endpoint-loopback `Self-Routing Feedback Guard` (`validate_sink_activation`, `endpoint_id_hash`) preventing capture-to-same-endpoint feedback loops.
+  - `config`: Atomic JSON persistence (`config.json.tmp` → `sync_all` → `rename`), corrupt-file `.corrupt` backup fallback, `portable.flag` resolution (`./config.json` vs `%APPDATA%\Multi-Audio\config.json`), and deduplicated/clamped sanitization.
+- **Windows WASAPI Audio Engine (`src/audio_engine/`)**:
+  - `com`: Strict COM MTA isolation (`CoInitializeEx(COINIT_MULTITHREADED)`), MMCSS `"Pro Audio"` thread boosting (`AvSetMmThreadCharacteristicsW`), SSE FTZ/DAZ denormal control, and `WAVEFORMATEXTENSIBLE` helpers.
+  - `discovery`: `IMMDeviceEnumerator` enumeration with transport classification (Built-in, Wired, USB, HDMI/DisplayPort, Bluetooth A2DP vs HFP Hands-Free).
+  - `capture`: Windows 10 `20348+` / Windows 11 PID-excluded Process Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` + `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) with automatic fallback to default-endpoint loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and `AUDCLNT_BUFFERFLAGS_SILENT` handling.
+  - `render`: Shared-mode event-driven per-sink render threads (`IAudioClient` + `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) with `AUDCLNT_E_DEVICE_INVALIDATED` isolation.
+  - `hotplug` & `control`: `IMMNotificationClient` listener, off-thread SPSC ring allocation and retired-slot reclamation, dynamic concurrent-Bluetooth (`>= 2`) jitter scaling, exponential-backoff reconnects, and `RetryCapture` recovery.
+- **Native Win32 / Direct2D Desktop UI, Tray & Accessibility (`src/ui/`)**:
+  - `window` & `renderer`: Hardware-accelerated Direct2D / DirectWrite UI with Per-Monitor V2 DPI scaling, deferred initialization, live 30–60 Hz meter repainting while visible, and full keyboard navigation (`Tab`/`Shift+Tab`, `Space`/`Enter`, `Arrow`, `PageUp`/`PageDown`, `Ctrl+M`, `Esc`).
+  - `controls` & `theme`: Device cards (enable toggle, `0–200%` volume slider, mute, `0–500 ms` delay bar + `-`/`+`, RMS/peak meter, `ppm` drift, state badges including `OfflineSaved`, `BlockedByFeedbackGuard`, `HfpQualityWarning`, `Reconnecting`), profile management (`Save`, `New`, `Delete`), and Windows High Contrast palette support (`SPI_GETHIGHCONTRAST`, `WM_THEMECHANGED`, `WM_SYSCOLORCHANGE`).
+  - `tray`: `Shell_NotifyIconW` notification area icon with dynamic context menu (Show/Hide, Master Mute, Profiles, Devices, Exit) and `TaskbarCreated` Explorer-restart recovery.
+  - `accessibility`: Win32 UI Automation (`IRawElementProviderSimple` / `IRawElementProviderFragmentRoot` / Toggle / RangeValue / Invoke) provider support for screen readers.
+- **Application Lifecycle, Footprint & Windows Packaging (`src/app/`, `build.rs`, `installer/`, `scripts/`, `.github/workflows/`)**:
+  - `single_instance` & `startup`: `Local\VelAstra.MultiAudio.Singleton` single-instance guard + foreground window reveal, and per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` `"--minimized"` startup toggle.
+  - Binary optimization & resource embedding: Static CRT (`+crt-static`), `/DELAYLOAD` OS DLLs, release LTO/strip profile (`~0.51 MB` `Multi-Audio.exe`), `assets/multi-audio.ico`, and `assets/app.manifest` (Per-Monitor V2 DPI + Common Controls v6 + `asInvoker`).
+  - Packaging & CI/CD: `installer/multi-audio.iss` (Inno Setup 6 installer `Multi-Audio-v0.1.0-win64-setup.exe`), `scripts/check-env.ps1`, `scripts/test.ps1`, `scripts/build.ps1`, `scripts/package.ps1` (`SHA256SUMS.txt` + optional `signtool.exe`), and `.github/workflows/ci.yml` & `release.yml`.
+- **Automated QA & Verification (`tests/`, `docs/`)**:
+  - `tests/unit`: SPSC ring buffer, DSP, config persistence, telemetry atomics, UI layout/control regressions, and `boundary_probes`.
+  - `tests/integration`: Pipeline lifecycle, live parameter updates, feedback guard enforcement, and `boundary_probes`.
+  - `tests/audio_sim`: Speaker-less audio simulation harness with synthetic generators (sine, multi-tone, unit impulse, log chirp), zero-allocation real-time assertion guards, `±ppm` clock-drift stress, concurrent Bluetooth jitter bursts, mixed sample-rate/HFP routing, silence transitions, and `AUDCLNT_E_DEVICE_INVALIDATED` fault injection.
+  - Documentation & ADRs: `docs/prd/PRD.md`, `docs/architecture/ARCHITECTURE.md`, `docs/architecture/TOOLCHAIN_AUDIT.md`, `docs/adr/ADR-0001` through `ADR-0004`, `docs/qa/TEST_STRATEGY.md`, `docs/qa/REAL_DEVICE_CHECKLIST.md`, and `docs/release/RELEASE_PROCESS.md`.
+
+[Unreleased]: https://github.com/VelAstra/Multi-Audio/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/VelAstra/Multi-Audio/releases/tag/v0.1.0
