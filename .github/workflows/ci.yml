@@ -80,7 +80,8 @@ jobs:
             "wasapi-audio-engine",
             "audio-qa-harness",
             "windows-exe-packaging",
-            "github-release-flow"
+            "github-release-flow",
+            "anti-slop-ui-design"
           )
           foreach ($skillName in $expectedSkills) {
             $skillPath = ".agents/skills/$skillName/SKILL.md"

@@ -12,7 +12,8 @@ use crate::ui::controls::{ActiveDrag, ControlId, UiState};
 use crate::ui::renderer::D2dRenderer;
 use crate::ui::theme::{ThemeKind, ThemePalette};
 use crate::ui::tray::{
-    load_app_window_icon, TrayAction, TrayManager, TrayMenuModel, WM_TRAY_CALLBACK,
+    load_app_icon_large, load_app_icon_small, TrayAction, TrayManager, TrayMenuModel,
+    WM_TRAY_CALLBACK,
 };
 use crate::ui::{StaComGuard, UiError};
 use std::cell::{Cell, RefCell};
@@ -92,17 +93,18 @@ pub fn run_main_window(cli_minimized: bool) -> Result<(), UiError> {
             .map_err(|e| UiError::Win32(format!("GetModuleHandleW failed: {e}")))?;
 
         let class_name = w!("VelAstra.MultiAudio.MainWindow");
-        let app_icon = load_app_window_icon();
+        let app_icon_large = load_app_icon_large();
+        let app_icon_small = load_app_icon_small();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinstance.into(),
-            hIcon: app_icon,
+            hIcon: app_icon_large,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH::default(),
             lpszClassName: class_name,
-            hIconSm: app_icon,
+            hIconSm: app_icon_small,
             ..Default::default()
         };
 
@@ -128,7 +130,7 @@ pub fn run_main_window(cli_minimized: bool) -> Result<(), UiError> {
         )
         .map_err(|e| UiError::Win32(format!("CreateWindowExW failed: {e}")))?;
 
-        let tray = TrayManager::new_with_icon(hwnd, app_icon);
+        let tray = TrayManager::new_with_icon(hwnd, app_icon_small);
         let show_window_msg = RegisterWindowMessageW(w!("VelAstra.MultiAudio.ShowWindow"));
         let state = Rc::new(RefCell::new(UiState::new(AppConfig::default())));
         let uia_shared = UiaShared::new(hwnd, Rc::clone(&state));

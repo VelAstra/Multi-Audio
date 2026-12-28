@@ -10,11 +10,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    LoadIconW, LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    MF_BYPOSITION, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_NULL,
+    GetSystemMetrics, LoadIconW, LoadImageW, PostMessageW, RegisterWindowMessageW,
+    SetForegroundWindow, TrackPopupMenu, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, MF_BYPOSITION, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -105,7 +105,7 @@ pub struct TrayManager {
 
 impl TrayManager {
     pub fn new(hwnd: HWND) -> Self {
-        let hicon = load_app_window_icon();
+        let hicon = load_app_icon_small();
         Self::new_with_icon(hwnd, hicon)
     }
 
@@ -335,15 +335,15 @@ const fn make_int_resource(id: u16) -> PCWSTR {
     PCWSTR(id as usize as *const u16)
 }
 
-pub fn load_app_window_icon() -> HICON {
+fn load_app_icon_sized(cx: i32, cy: i32) -> HICON {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         if let Ok(handle) = LoadImageW(
             hinst,
             make_int_resource(1),
             IMAGE_ICON,
-            32,
-            32,
+            cx.max(1),
+            cy.max(1),
             LR_DEFAULTCOLOR | LR_SHARED,
         ) {
             if !handle.is_invalid() {
@@ -352,6 +352,22 @@ pub fn load_app_window_icon() -> HICON {
         }
         LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
+}
+
+pub fn load_app_icon_large() -> HICON {
+    let cx = unsafe { GetSystemMetrics(SM_CXICON) };
+    let cy = unsafe { GetSystemMetrics(SM_CYICON) };
+    load_app_icon_sized(if cx > 0 { cx } else { 32 }, if cy > 0 { cy } else { 32 })
+}
+
+pub fn load_app_icon_small() -> HICON {
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    load_app_icon_sized(if cx > 0 { cx } else { 16 }, if cy > 0 { cy } else { 16 })
+}
+
+pub fn load_app_window_icon() -> HICON {
+    load_app_icon_large()
 }
 
 /// Suppresses unused import warning if HMENU is only used via CreatePopupMenu return type.

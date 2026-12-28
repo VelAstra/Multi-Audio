@@ -1,6 +1,9 @@
 ---
 name: anti-slop-ui-design
 description: Tactile hardware-inspired UI and brand design system for Multi-Audio (Win32/Direct2D + SVG brand assets). Use when updating colors, typography, icons, logos, device cards, meters, or documentation visuals to prevent generic AI-slop aesthetics.
+license: GPL-3.0
+metadata:
+  version: "1.0.0"
 ---
 
 # Anti-Slop UI & Brand Design Skill (`anti-slop-ui-design`)

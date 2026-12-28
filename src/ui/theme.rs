@@ -38,6 +38,7 @@ pub struct ThemePalette {
     pub text_on_accent: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
     pub accent_grad_start: D2D1_COLOR_F,
+    pub accent_grad_mid: D2D1_COLOR_F,
     pub accent_grad_end: D2D1_COLOR_F,
     pub accent_soft: D2D1_COLOR_F,
     pub success: D2D1_COLOR_F,
@@ -81,6 +82,7 @@ impl ThemePalette {
             text_on_accent: rgba(0x12, 0x0E, 0x0B, 255),
             accent: rgba(0xFF, 0x6B, 0x1A, 255),
             accent_grad_start: rgba(0xFF, 0x4D, 0x00, 255),
+            accent_grad_mid: rgb_hex(0xFF7A1A),
             accent_grad_end: rgba(0xFF, 0xB0, 0x20, 255),
             accent_soft: rgba(0x38, 0x1F, 0x10, 255),
             success: rgba(0x34, 0xD3, 0x99, 255),
@@ -113,6 +115,7 @@ impl ThemePalette {
             text_on_accent: rgba(0xFF, 0xFF, 0xFF, 255),
             accent: rgba(0xE8, 0x53, 0x0E, 255),
             accent_grad_start: rgba(0xDC, 0x3E, 0x00, 255),
+            accent_grad_mid: rgb_hex(0xE8530E),
             accent_grad_end: rgba(0xFF, 0x8C, 0x1A, 255),
             accent_soft: rgba(0xFF, 0xF0, 0xE6, 255),
             success: rgba(0x05, 0x96, 0x69, 255),
@@ -152,6 +155,7 @@ impl ThemePalette {
             text_on_accent: hilight_fg,
             accent: hilight,
             accent_grad_start: hilight,
+            accent_grad_mid: hilight,
             accent_grad_end: hilight,
             accent_soft: btn_face,
             success: hilight,
@@ -176,6 +180,16 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> D2D1_COLOR_F {
         b: (b as f32) / 255.0,
         a: (a as f32) / 255.0,
     }
+}
+
+#[inline]
+const fn rgb_hex(hex: u32) -> D2D1_COLOR_F {
+    rgba(
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+        255,
+    )
 }
 
 fn sys_color(index: SYS_COLOR_INDEX) -> D2D1_COLOR_F {

@@ -6,16 +6,19 @@ use crate::ui::theme::{ThemeKind, ThemePalette};
 use windows::core::{w, Interface, HRESULT};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1GradientStopCollection,
     ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -33,9 +36,11 @@ struct TextFormats {
     body_bold: IDWriteTextFormat,
     small: IDWriteTextFormat,
     small_bold: IDWriteTextFormat,
+    small_bold_left: IDWriteTextFormat,
     center: IDWriteTextFormat,
     right_small: IDWriteTextFormat,
     mono_small: IDWriteTextFormat,
+    mono_center: IDWriteTextFormat,
     mono_right: IDWriteTextFormat,
 }
 
@@ -182,6 +187,7 @@ impl D2dRenderer {
         let brush_scroll_thumb = create_solid_color_brush(rt_ref, &p.scrollbar_thumb)?;
 
         let is_hc = p.kind == ThemeKind::HighContrast;
+        let accent_stops = accent_gradient_stops(p);
         let grad_header_bar = create_linear_gradient_brush(
             rt_ref,
             D2D_POINT_2F { x: 0.0, y: 0.0 },
@@ -189,15 +195,7 @@ impl D2dRenderer {
                 x: w.max(100.0),
                 y: 0.0,
             },
-            &p.accent_grad_start,
-            &p.accent_grad_end,
-        )?;
-        let grad_emblem = create_linear_gradient_brush(
-            rt_ref,
-            D2D_POINT_2F { x: 16.0, y: 39.0 },
-            D2D_POINT_2F { x: 42.0, y: 13.0 },
-            &p.accent_grad_start,
-            &p.accent_grad_end,
+            &accent_stops,
         )?;
 
         // 1. Header background & title
@@ -210,17 +208,16 @@ impl D2dRenderer {
         }
 
         // Vector acoustic fan-out brand emblem (16..42, 13..39)
-        let emblem = D2D1_ROUNDED_RECT {
-            rect: d2d_rect(16.0, 13.0, 42.0, 39.0),
-            radiusX: 6.5,
-            radiusY: 6.5,
-        };
-        if is_hc {
-            rt.FillRoundedRectangle(&emblem, &brush_accent);
-        } else {
-            rt.FillRoundedRectangle(&emblem, &grad_emblem);
-        }
-        draw_brand_emblem_vector(rt, 16.0, 13.0, 26.0, &brush_text_accent);
+        draw_brand_emblem_vector(
+            &self.d2d_factory,
+            rt,
+            16.0,
+            13.0,
+            26.0,
+            p,
+            &brush_accent,
+            &brush_text_accent,
+        )?;
         draw_text(
             rt,
             "Multi-Audio",
@@ -351,7 +348,7 @@ impl D2dRenderer {
             draw_text(
                 rt,
                 &format!("Master Peak: {master_db}"),
-                &self.formats.right_small,
+                &self.formats.mono_right,
                 d2d_rect(w - 160.0, 56.0, w - 16.0, 82.0),
                 &brush_text_dim,
             );
@@ -390,7 +387,7 @@ impl D2dRenderer {
             draw_text(
                 rt,
                 &label,
-                &self.formats.small_bold,
+                &self.formats.small_bold_left,
                 d2d_rect(
                     ctrl.rect.left + 10.0,
                     ctrl.rect.top,
@@ -455,7 +452,7 @@ impl D2dRenderer {
         draw_text(
             rt,
             &format!("OUTPUT DEVICES ({active_cnt} active{bt_note})"),
-            &self.formats.small_bold,
+            &self.formats.small_bold_left,
             d2d_rect(16.0, 130.0, w - 220.0, 150.0),
             &brush_text_dim,
         );
@@ -649,6 +646,7 @@ unsafe fn draw_device_card(
 
     if matches!(vis, DeviceCardVisualState::ActiveStreaming) && !is_hc {
         let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
+        let accent_stops = accent_gradient_stops(palette);
         if let Ok(rail_grad) = create_linear_gradient_brush(
             rt_ref,
             D2D_POINT_2F {
@@ -659,8 +657,7 @@ unsafe fn draw_device_card(
                 x: row.card_rect.left,
                 y: row.card_rect.top,
             },
-            &palette.accent_grad_start,
-            &palette.accent_grad_end,
+            &accent_stops,
         ) {
             let rail = D2D1_ROUNDED_RECT {
                 rect: d2d_rect(
@@ -859,6 +856,7 @@ unsafe fn draw_device_card(
         let norm = (row.volume_percent as f32 / 200.0).clamp(0.0, 1.0);
         let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
         let grad_fill = if !is_hc && vol_ctrl.enabled {
+            let accent_stops = accent_gradient_stops(palette);
             create_linear_gradient_brush(
                 rt_ref,
                 D2D_POINT_2F {
@@ -869,8 +867,7 @@ unsafe fn draw_device_card(
                     x: vol_ctrl.rect.right,
                     y: vol_ctrl.rect.top,
                 },
-                &palette.accent_grad_start,
-                &palette.accent_grad_end,
+                &accent_stops,
             )
             .ok()
         } else {
@@ -981,7 +978,7 @@ unsafe fn draw_device_card(
         draw_text(
             rt,
             &format!("{} ms", row.delay_ms),
-            &formats.center,
+            &formats.mono_center,
             to_d2d_rect(delay_ctrl.rect),
             b.text,
         );
@@ -1063,6 +1060,7 @@ unsafe fn draw_device_card(
             );
         } else {
             let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
+            let meter_stops = meter_gradient_stops(palette);
             if let Ok(meter_grad) = create_linear_gradient_brush(
                 rt_ref,
                 D2D_POINT_2F {
@@ -1073,8 +1071,7 @@ unsafe fn draw_device_card(
                     x: meter_right,
                     y: meter_rect.top,
                 },
-                &palette.meter_low,
-                &palette.meter_high,
+                &meter_stops,
             ) {
                 rt.FillRectangle(
                     &d2d_rect(
@@ -1439,6 +1436,11 @@ unsafe fn create_text_formats(factory: &IDWriteFactory) -> windows::core::Result
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?,
+        small_bold_left: make(
+            11.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?,
         center: make(
             12.0,
             DWRITE_FONT_WEIGHT_NORMAL,
@@ -1455,6 +1457,12 @@ unsafe fn create_text_formats(factory: &IDWriteFactory) -> windows::core::Result
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?,
+        mono_center: make_font(
+            w!("Consolas"),
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?,
         mono_right: make_font(
             w!("Consolas"),
             11.0,
@@ -1464,72 +1472,225 @@ unsafe fn create_text_formats(factory: &IDWriteFactory) -> windows::core::Result
     })
 }
 
+#[inline]
+const fn color_rgb_hex(hex: u32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: (((hex >> 16) & 0xFF) as f32) / 255.0,
+        g: (((hex >> 8) & 0xFF) as f32) / 255.0,
+        b: ((hex & 0xFF) as f32) / 255.0,
+        a: 1.0,
+    }
+}
+
+#[inline]
+fn accent_gradient_stops(p: &ThemePalette) -> [D2D1_GRADIENT_STOP; 3] {
+    [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: p.accent_grad_start,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.52,
+            color: p.accent_grad_mid,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: p.accent_grad_end,
+        },
+    ]
+}
+
+#[inline]
+fn meter_gradient_stops(p: &ThemePalette) -> [D2D1_GRADIENT_STOP; 3] {
+    [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: p.meter_low,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.55,
+            color: p.meter_mid,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: p.meter_high,
+        },
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_brand_emblem_vector(
+    d2d_factory: &ID2D1Factory,
     rt: &ID2D1HwndRenderTarget,
     x: f32,
     y: f32,
     size: f32,
-    fg: &ID2D1SolidColorBrush,
-) {
+    p: &ThemePalette,
+    brush_accent: &ID2D1SolidColorBrush,
+    brush_text_accent: &ID2D1SolidColorBrush,
+) -> windows::core::Result<()> {
     let s = size / 26.0;
-    let src = D2D_POINT_2F {
-        x: x + 6.5 * s,
-        y: y + 13.0 * s,
+    let is_hc = p.kind == ThemeKind::HighContrast;
+    let rt_ref: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = rt;
+
+    let squircle = D2D1_ROUNDED_RECT {
+        rect: d2d_rect(x, y, x + size, y + size),
+        radiusX: 6.5 * s,
+        radiusY: 6.5 * s,
     };
-    let out_top = D2D_POINT_2F {
-        x: x + 18.0 * s,
-        y: y + 6.8 * s,
+
+    if is_hc {
+        rt.FillRoundedRectangle(&squircle, brush_accent);
+    } else {
+        let squircle_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color_rgb_hex(0x1C1815),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color_rgb_hex(0x0E0D0C),
+            },
+        ];
+        let squircle_grad = create_linear_gradient_brush(
+            rt_ref,
+            D2D_POINT_2F { x, y },
+            D2D_POINT_2F { x, y: y + size },
+            &squircle_stops,
+        )?;
+        let bevel_border = create_solid_color_brush(rt_ref, &color_rgb_hex(0x332B25))?;
+        rt.FillRoundedRectangle(&squircle, &squircle_grad);
+        rt.DrawRoundedRectangle(&squircle, &bevel_border, 1.0 * s, None);
+    }
+
+    let accent_grad_holder;
+    let fg_brush: &ID2D1Brush = if is_hc {
+        brush_text_accent
+    } else {
+        let accent_stops = accent_gradient_stops(p);
+        accent_grad_holder = create_linear_gradient_brush(
+            rt_ref,
+            D2D_POINT_2F { x, y: y + size },
+            D2D_POINT_2F { x: x + size, y },
+            &accent_stops,
+        )?;
+        &accent_grad_holder
     };
-    let out_mid = D2D_POINT_2F {
-        x: x + 19.2 * s,
-        y: y + 13.0 * s,
+
+    let pt = |u: f32, v: f32| D2D_POINT_2F {
+        x: x + (u / 512.0) * size,
+        y: y + (v / 512.0) * size,
     };
-    let out_bot = D2D_POINT_2F {
-        x: x + 18.0 * s,
-        y: y + 19.2 * s,
-    };
-    rt.DrawLine(src, out_top, fg, 1.8 * s, None);
-    rt.DrawLine(src, out_mid, fg, 1.8 * s, None);
-    rt.DrawLine(src, out_bot, fg, 1.8 * s, None);
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: src,
-            radiusX: 2.6 * s,
-            radiusY: 2.6 * s,
-        },
-        fg,
-    );
-    for (pt, r) in [(out_top, 1.9), (out_mid, 2.2), (out_bot, 1.9)] {
+
+    let fan_geom = d2d_factory.CreatePathGeometry()?;
+    {
+        let sink = fan_geom.Open()?;
+        let start = pt(148.0, 256.0);
+
+        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: pt(220.0, 256.0),
+            point2: pt(232.0, 148.0),
+            point3: pt(316.0, 148.0),
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddLine(pt(326.0, 256.0));
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: pt(220.0, 256.0),
+            point2: pt(232.0, 364.0),
+            point3: pt(316.0, 364.0),
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+    }
+
+    let arc_geom = d2d_factory.CreatePathGeometry()?;
+    {
+        let sink = arc_geom.Open()?;
+        let arc_r = (106.0 / 512.0) * size;
+        sink.BeginFigure(pt(402.0, 184.0), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: pt(402.0, 328.0),
+            size: D2D_SIZE_F {
+                width: arc_r,
+                height: arc_r,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+    }
+
+    let round_stroke = d2d_factory
+        .CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            },
+            None,
+        )
+        .ok();
+
+    rt.DrawGeometry(&fan_geom, fg_brush, 1.3 * s, round_stroke.as_ref());
+    rt.DrawGeometry(&arc_geom, fg_brush, 1.05 * s, round_stroke.as_ref());
+
+    let src = pt(136.0, 256.0);
+    let out_top = pt(344.0, 148.0);
+    let out_mid = pt(356.0, 256.0);
+    let out_bot = pt(344.0, 364.0);
+
+    let nodes = [
+        (src, 2.25 * s, 0.90 * s),
+        (out_top, 1.55 * s, 0.58 * s),
+        (out_mid, 1.75 * s, 0.68 * s),
+        (out_bot, 1.55 * s, 0.58 * s),
+    ];
+
+    for (center, outer_r, _) in nodes {
         rt.FillEllipse(
             &D2D1_ELLIPSE {
-                point: pt,
-                radiusX: r * s,
-                radiusY: r * s,
+                point: center,
+                radiusX: outer_r,
+                radiusY: outer_r,
             },
-            fg,
+            fg_brush,
         );
     }
+
+    if !is_hc {
+        let inner_dot_brush = create_solid_color_brush(rt_ref, &color_rgb_hex(0x14110F))?;
+        for (center, _, inner_r) in nodes {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: center,
+                    radiusX: inner_r,
+                    radiusY: inner_r,
+                },
+                &inner_dot_brush,
+            );
+        }
+    }
+
+    Ok(())
 }
 
 unsafe fn create_linear_gradient_brush(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     start: D2D_POINT_2F,
     end: D2D_POINT_2F,
-    c0: &D2D1_COLOR_F,
-    c1: &D2D1_COLOR_F,
+    stops: &[D2D1_GRADIENT_STOP],
 ) -> windows::core::Result<ID2D1LinearGradientBrush> {
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: *c0,
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: *c1,
-        },
-    ];
     let collection: ID2D1GradientStopCollection =
-        rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
     let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
         startPoint: start,
         endPoint: end,

@@ -5,12 +5,15 @@ use multi_audio::core::types::{
 };
 use multi_audio::ui::accessibility::{create_root_provider, UiaShared};
 use multi_audio::ui::controls::{DeviceCardVisualState, UiState};
+use multi_audio::ui::theme::{ThemeKind, ThemePalette};
 use multi_audio::ui::tray::TrayMenuModel;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_HIGHLIGHT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderFragment, IRawElementProviderSimple, NavigateDirection_FirstChild,
@@ -413,4 +416,74 @@ fn format_startup_command_quotes_paths_with_spaces_and_strips_verbatim_prefix() 
         format_startup_command(extended),
         r#""c:\Users\Rayhan\Documents\AI\Multi Audio\Multi-Audio.exe" --minimized"#
     );
+}
+
+fn assert_d2d_rgb(actual: D2D1_COLOR_F, expected_hex: u32, label: &str) {
+    let er = ((expected_hex >> 16) & 0xFF) as u8;
+    let eg = ((expected_hex >> 8) & 0xFF) as u8;
+    let eb = (expected_hex & 0xFF) as u8;
+    assert!(
+        (actual.r - (er as f32 / 255.0)).abs() < 1e-6
+            && (actual.g - (eg as f32 / 255.0)).abs() < 1e-6
+            && (actual.b - (eb as f32 / 255.0)).abs() < 1e-6
+            && (actual.a - 1.0).abs() < 1e-6,
+        "{label}: expected #{expected_hex:06X}, got rgba({:.4}, {:.4}, {:.4}, {:.4})",
+        actual.r,
+        actual.g,
+        actual.b,
+        actual.a
+    );
+}
+
+fn assert_d2d_eq(a: D2D1_COLOR_F, b: D2D1_COLOR_F, label: &str) {
+    assert!(
+        (a.r - b.r).abs() < 1e-6
+            && (a.g - b.g).abs() < 1e-6
+            && (a.b - b.b).abs() < 1e-6
+            && (a.a - b.a).abs() < 1e-6,
+        "{label}: color mismatch ({:?} vs {:?})",
+        (a.r, a.g, a.b, a.a),
+        (b.r, b.g, b.b, b.a)
+    );
+}
+
+#[test]
+fn theme_palette_dark_uses_warm_obsidian_and_3_stop_molten_orange_gradient() {
+    let p = ThemePalette::dark();
+    assert_eq!(p.kind, ThemeKind::Dark);
+    assert_d2d_rgb(p.window_bg, 0x0E0D0C, "dark window_bg");
+    assert_d2d_rgb(p.accent_grad_start, 0xFF4D00, "dark accent_grad_start");
+    assert_d2d_rgb(p.accent_grad_mid, 0xFF7A1A, "dark accent_grad_mid");
+    assert_d2d_rgb(p.accent_grad_end, 0xFFB020, "dark accent_grad_end");
+}
+
+#[test]
+fn theme_palette_light_uses_warm_alabaster_and_3_stop_molten_orange_gradient() {
+    let p = ThemePalette::light();
+    assert_eq!(p.kind, ThemeKind::Light);
+    assert_d2d_rgb(p.window_bg, 0xF6F3EE, "light window_bg");
+    assert_d2d_rgb(p.accent_grad_start, 0xDC3E00, "light accent_grad_start");
+    assert_d2d_rgb(p.accent_grad_mid, 0xE8530E, "light accent_grad_mid");
+    assert_d2d_rgb(p.accent_grad_end, 0xFF8C1A, "light accent_grad_end");
+}
+
+#[test]
+fn theme_palette_high_contrast_disables_custom_gradient_and_uses_system_highlight() {
+    let p = ThemePalette::high_contrast();
+    assert_eq!(p.kind, ThemeKind::HighContrast);
+    let colorref = unsafe { GetSysColor(COLOR_HIGHLIGHT) };
+    let expected = D2D1_COLOR_F {
+        r: ((colorref & 0xFF) as u8) as f32 / 255.0,
+        g: (((colorref >> 8) & 0xFF) as u8) as f32 / 255.0,
+        b: (((colorref >> 16) & 0xFF) as u8) as f32 / 255.0,
+        a: 1.0,
+    };
+    assert_d2d_eq(
+        p.accent,
+        expected,
+        "high_contrast accent == COLOR_HIGHLIGHT",
+    );
+    assert_d2d_eq(p.accent_grad_start, p.accent, "high_contrast grad_start");
+    assert_d2d_eq(p.accent_grad_mid, p.accent, "high_contrast grad_mid");
+    assert_d2d_eq(p.accent_grad_end, p.accent, "high_contrast grad_end");
 }
