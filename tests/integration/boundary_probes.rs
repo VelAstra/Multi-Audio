@@ -103,9 +103,9 @@ fn capture_fanout_max_sinks_16_saturation_and_17th_rejection() {
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, 48_000);
 
     let mut consumers = Vec::with_capacity(MAX_SINKS);
-    for i in 0..MAX_SINKS {
+    for (i, slot) in telemetry.slots.iter().enumerate().take(MAX_SINKS) {
         let (prod, cons) = rtrb::RingBuffer::<[f32; 2]>::new(2048);
-        telemetry.slots[i].set_state(SinkRuntimeState::ActiveStreaming);
+        slot.set_state(SinkRuntimeState::ActiveStreaming);
         cmd_tx
             .push(CaptureControlCmd::AddSink(SinkSlotProducer {
                 slot_id: (i as u32) + 1,
