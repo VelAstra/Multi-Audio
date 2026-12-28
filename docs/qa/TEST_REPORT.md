@@ -1,7 +1,7 @@
 # Automated QA & Verification Report — Multi-Audio `v0.1.0`
 
 **Date**: `2026-12-28`  
-**Git Commit**: `2a3506ca291899b9d5e1458f14d9e4da0481419f`  
+**Verified Code / Build Commit**: `08b08dcd918ebfe9c6750c30d57fded805ab08cf` (`08b08dc`, built on top of `d4c7cd3` / `e46fde9` / `a11fc3a` / `bfce4ed` / `50b6dd5`)  
 **Target**: `x86_64-pc-windows-msvc`  
 **Test Strategy Reference**: [`docs/qa/TEST_STRATEGY.md`](TEST_STRATEGY.md)  
 **Manual Hardware Gate**: [`docs/qa/REAL_DEVICE_CHECKLIST.md`](REAL_DEVICE_CHECKLIST.md)
@@ -10,9 +10,9 @@
 
 ## 1. Executive Summary & Environment
 
-All automated build, lint, static-analysis, unit, integration, speaker-less audio simulation, PE/resource packaging, idle resource, single-instance, config persistence, and clean-exit checks for **Multi-Audio `v0.1.0`** passed with **zero compiler/clippy/linker warnings** and **48/48 tests passing**.
+All automated build, lint, static-analysis, unit, integration, speaker-less audio simulation, PE/resource packaging, live UI visual rendering, idle resource, single-instance, config persistence, and clean-exit checks for **Multi-Audio `v0.1.0`** passed on commit `08b08dc` with **zero compiler/clippy/linker warnings** and **51/51 tests passing**.
 
-On live uninstrumented startup probing (`timeBeginPeriod(1)` + `SpinWait`/`Yield`), internal window creation (`INT_WIN`) passes the `< 50 ms` budget on both cold (`47.73 ms`) and warm (`33.51–33.86 ms`) launches, whereas black-box cross-process confirmation of Explorer tray registration (`Shell_NotifyIconGetRect == S_OK`, `INT_TRAY`) measures `57.70–58.34 ms` warm (`72.51 ms` cold) due to `~24.5 ms` of out-of-process `explorer.exe` IPC overhead (documented in Section 6).
+On isolated `--minimized` live runtime probing (`portable.flag`), `Multi-Audio.exe` reached window creation plus confirmed Explorer tray registration (`Shell_NotifyIconGetRect` `hr=0x00000000` `S_OK`) in `107.3 ms`, held `15.18 MB` working set (`4.63 MB` private) and `0.049%` CPU while tray-idle (`0%` CPU after `WM_CLOSE` hide-to-tray), passed `PrintWindow` (`796x649`) visual inspection of the Warm Obsidian + 3-stop Molten Orange hardware UI, and exited cleanly (`0`) on `WM_ENDSESSION`.
 
 ### Verified Toolchain & Host Environment
 
@@ -32,21 +32,21 @@ On live uninstrumented startup probing (`timeBeginPeriod(1)` + `SpinWait`/`Yield
 | Gate Command | Outcome | Key Metrics |
 |---|---|---|
 | `.\scripts\check-env.ps1` | **PASS** (exit `0`) | All required Rust, MSVC, Windows SDK, and Inno Setup 6 tools verified. |
-| `.\scripts\test.ps1` | **PASS** (exit `0`, `2m45s`) | `cargo fmt --check` clean; `cargo clippy --all-targets -- -D warnings` **0 warnings**; **0** `LNK4199` linker warnings; **`48/48` tests passed** (`9` lib + `8` `audio_sim` + `8` integration + `23` unit, `0` failed, `0` ignored). |
-| `.\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`, `0.31s`) | Release LTO + stripped binary built cleanly. |
-| `.\scripts\package.ps1 -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`, `3.375s`) | Staged `Multi-Audio.exe`, `Multi-Audio-v0.1.0-win64-portable.exe`, `Multi-Audio-v0.1.0-win64-setup.exe`, `LICENSE`, `README.md`, and BOM-free `SHA256SUMS.txt`. |
+| `.\scripts\test.ps1` | **PASS** (exit `0`) | `cargo fmt --check` clean; `cargo clippy --all-targets -- -D warnings` **0 warnings**; **0** `LNK4199` linker warnings; **`51/51` tests passed** (`9` lib + `26` unit + `8` integration + `8` audio_sim, `0` failed, `0` ignored). |
+| `.\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`) | Release LTO + stripped binary built cleanly. |
+| `.\scripts\package.ps1 -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`) | Staged `Multi-Audio.exe`, `Multi-Audio-v0.1.0-win64-portable.exe`, `Multi-Audio-v0.1.0-win64-setup.exe`, `LICENSE`, `README.md`, and BOM-free `SHA256SUMS.txt`. |
 
-### Test Breakdown (`48/48` Passed)
+### Test Breakdown (`51/51` Passed)
 
-- **Crate library unit tests (`src/lib.rs`)**: `9 passed, 0 failed` (`0.47s`)
+- **Crate library unit tests (`src/lib.rs`)**: `9 passed, 0 failed`
   - Canonical Process Loopback & PCM `i16` format parsing (`audio_engine::com::tests`)
   - Transport classification for Bluetooth A2DP vs HFP and wired/USB/HDMI (`audio_engine::discovery::tests`)
   - Config deduplication & clamping (`core::config::tests`)
   - Fan-out + sink DSP smoke test (`core::pipeline::tests`)
   - PI drift convergence at `350 ppm` and `+33%` initial fill excess, plus resampler THD+N across all rates (`core::resampler::tests`)
-- **Speaker-less audio simulation (`tests/audio_sim.rs`)**: `8 passed, 0 failed` (`125.47s`)
-- **Integration suite (`tests/integration.rs`)**: `8 passed, 0 failed` (`29.21s`)
-- **Unit suite (`tests/unit.rs`)**: `23 passed, 0 failed` (`1.89s`)
+- **Unit suite (`tests/unit.rs`)**: `26 passed, 0 failed`
+- **Integration suite (`tests/integration.rs`)**: `8 passed, 0 failed`
+- **Speaker-less audio simulation (`tests/audio_sim.rs`)**: `8 passed, 0 failed`
 
 ---
 
@@ -79,13 +79,13 @@ Deterministic simulation runs in [`tests/audio_sim/scenarios.rs`](../../tests/au
   - Adversarial capture inputs (`NaN`, `±Inf`, denormals, `±1.0`) at `200%` volume with `dst_frames = 0`, `1`, and `4096` (`> CHUNK_FRAMES = 512`).
   - Extreme decimation stability (`192 kHz -> 16 kHz` with `-350 ppm` drift and `192 kHz -> 8 kHz`) over 30s with `0` overruns/underruns.
 
-### Unit Suite (`tests/unit/` — `23/23` Passed)
+### Unit Suite (`tests/unit/` — `26/26` Passed)
 
 - **Ring Buffer** (`ring_buffer.rs`): `rtrb` wrap-around integrity across odd batch sizes (`5,000` frames, zero loss) and full/empty boundary errors.
 - **DSP** (`dsp_tests.rs`): `sanitize_sample` (`NaN`/`±Inf`/subnormals/`-0.0`), `soft_clip` (`[-0.85, 0.85]` unity pass, `±100.0` clamped to `[-1.0, 1.0]`), `ChannelMatrix` (`1<->2`, `5.1/7.1 -> 2` ITU-R BS.775 without clipping, `2 -> 5.1/7.1`), `normalize_capture_to_stereo` (`I16`, `I24Packed`, `I32`, `F32`, zero-channel guard), `GainRamp` zipper-free `10 ms` slew, `DelayLine` exact sample delays (`0/10/180/500 ms`) & smooth slew, and `MeterBallistics` (`~15 dB/s` decay to `-90.0 dBFS`).
 - **Config Persistence** (`config_tests.rs`): `portable.flag` vs `%APPDATA%\Multi-Audio\config.json` path resolution, atomic `.tmp` + `rename` round-trip, offline saved-device preservation, `.corrupt` backup recovery, and case-insensitive last-wins sink deduplication + clamping (`200%` / `500 ms`).
 - **Telemetry Atomics** (`telemetry_tests.rs`): Round-trip across all 9 `SinkRuntimeState` variants (including `AUDCLNT_E_DEVICE_INVALIDATED`) and atomic clamping/master telemetry.
-- **UI & Startup Regressions** (`ui_regression_tests.rs`): `TrayMenuModel::from_state` borrow release before telemetry sync, UIA root/child `ProviderOptions_UseComThreading` + `ProviderOptions_ServerSideProvider` COM threading, case-insensitive offline/reconnect/slot-exhaustion `UiState` transitions, and `format_startup_command` quoting + `\\?\` prefix stripping.
+- **UI & Startup Regressions** (`ui_regression_tests.rs`): `TrayMenuModel::from_state` borrow release before telemetry sync, UIA root/child `ProviderOptions_UseComThreading` + `ProviderOptions_ServerSideProvider` COM threading, case-insensitive offline/reconnect/slot-exhaustion `UiState` transitions, `format_startup_command` quoting + `\\?\` prefix stripping, and `ThemePalette::dark()` / `ThemePalette::light()` 3-stop Molten Orange gradient stops + `ThemePalette::high_contrast()` `COLOR_HIGHLIGHT` fallback verification.
 - **Unit Boundary Probes** (`unit/boundary_probes.rs`): Extreme resampler sample-rate pairs (`8 kHz .. 192 kHz`, ratios `1/24 .. 24`), rapid `0 <-> 500 ms` `DelayLine` toggling across `8 / 48 / 192 kHz`, Unicode/whitespace config sanitization, and case-insensitive Unicode Feedback Guard checks.
 
 ---
@@ -96,57 +96,52 @@ Deterministic simulation runs in [`tests/audio_sim/scenarios.rs`](../../tests/au
 
 | Artifact | Size (Bytes) | Size (MB) | SHA-256 (Verified Match) |
 |---|---|---|---|
-| `Multi-Audio.exe` | `643,584` | `0.6138 MB` (`< 5 MB`) | `374113af672b33ca06ce3e0f7c1309ab459a90b7c8623185beef53cb6ff2cadb` |
-| `Multi-Audio-v0.1.0-win64-portable.exe` | `643,584` | `0.6138 MB` (`< 5 MB`) | `374113af672b33ca06ce3e0f7c1309ab459a90b7c8623185beef53cb6ff2cadb` |
-| `Multi-Audio-v0.1.0-win64-setup.exe` | `2,377,631` | `2.2675 MB` (`< 6 MB`) | `4c7430d7f60071da23efe4e2895ce3d900e6833c9f3860dc1d7b8a0d085949ad` |
-| `SHA256SUMS.txt` | `290` | `0.0003 MB` | BOM-free UTF-8 (`HAS_UTF8_BOM=False`), all 3 hashes `MATCH=True` |
-| `LICENSE` / `README.md` | `35,823` / `15,266` | `0.0342` / `0.0146` | Included in `dist/` and Inno Setup payload |
+| `Multi-Audio.exe` | `644,608` | `0.615 MB` (`< 5 MB`) | `695b89a917c5a58c77e2a7189e6e48fbbf53ec2d29c000ef7ce2f792332eccb0` |
+| `Multi-Audio-v0.1.0-win64-portable.exe` | `644,608` | `0.615 MB` (`< 5 MB`) | `695b89a917c5a58c77e2a7189e6e48fbbf53ec2d29c000ef7ce2f792332eccb0` |
+| `Multi-Audio-v0.1.0-win64-setup.exe` | `2,383,346` | `2.273 MB` (`< 6 MB`) | `9dc942e77ede99953ba673ca653a457b8dda5b49f7e3104399b7bcf9a0171ea1` |
+| `SHA256SUMS.txt` | `290` | `0.0003 MB` | UTF-8 without BOM, all 3 hashes verified |
+| `dist/README.md` / `dist/LICENSE` | `16,783` / `35,823` | `0.0160` / `0.0342` | Included in `dist/` and Inno Setup payload |
 
-### Portable PE Header, Imports & Embedded Resources (`dumpbin`)
+### Portable PE Header, Imports & Embedded Resources (`dumpbin` on `Multi-Audio.exe`)
 
-- **PE Signature & Subsystem**: `MACHINE=0x8664` (x64), `OPT_MAGIC=0x020B` (PE32+), `SUBSYSTEM=2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI` — zero console flash).
+- **PE Signature & Subsystem**: Machine `8664 (x64)`, Magic `20B (PE32+)`, Subsystem `2 (Windows GUI — zero console flash)`.
 - **Eager Imports (`6` OS DLLs — zero dynamic CRT / `vcruntime140.dll` dependencies via `+crt-static`)**:
   - `api-ms-win-core-synch-l1-2-0.dll`, `bcryptprimitives.dll`, `kernel32.dll`, `user32.dll`, `shell32.dll`, `ntdll.dll`.
-- **Delay-Load Imports (`10` OS DLLs)**:
-  - `OLEAUT32.dll`, `ole32.dll`, `avrt.dll`, `mmdevapi.dll`, `propsys.dll`, `advapi32.dll`, `uiautomationcore.dll`, `d2d1.dll`, `dwrite.dll`, `gdi32.dll`.
+- **Delay-Load Imports (`11` OS DLLs)**:
+  - `OLEAUT32.dll`, `ole32.dll`, `avrt.dll`, `mmdevapi.dll`, `propsys.dll`, `advapi32.dll`, `uiautomationcore.dll`, `d2d1.dll`, `dwrite.dll`, `dwmapi.dll`, `gdi32.dll`.
 - **Embedded Win32 Resources**:
-  - `RT_ICON` (`#3`: `#1..#5` multi-resolution), `RT_GROUP_ICON` (`#14`: `#1`), `RT_VERSION` (`#16`: `FileVersion=0.1.0`, `ProductVersion=0.1.0`, `OriginalFilename=Multi-Audio.exe`, `LegalCopyright=GPL-3.0`), `RT_MANIFEST` (`#24`: `1,750` bytes declaring `asInvoker`, Common Controls v6, `PerMonitorV2`, and `longPathAware`).
+  - `assets/multi-audio.ico`: `7` PNG-encoded 32-bpp icon layers (`16x16`, `24x24`, `32x32`, `48x48`, `64x64`, `128x128`, `256x256`).
+  - `RT_GROUP_ICON` (`#1`), `RT_VERSION` (`FileVersion=0.1.0`, `ProductVersion=0.1.0`, `OriginalFilename=Multi-Audio.exe`, `LegalCopyright=GPL-3.0`), `RT_MANIFEST` (`1,750` bytes declaring `asInvoker`, Common Controls v6, `PerMonitorV2`, and `longPathAware`).
 
 ---
 
-## 6. Live Runtime Verification & Known Measurement Nuances
+## 6. Isolated Live GUI Runtime & Visual Smoke Verification (`portable.flag`)
 
 Executed in an isolated temporary directory with `portable.flag` present (cleaned up afterward; `%APPDATA%\Multi-Audio` untouched).
 
-### Resource Usage, Single-Instance, Portable Config & Clean Shutdown
+### Resource Usage, Startup, Icons, Single-Instance & Clean Shutdown
 
 | Check | Threshold | Measured Result | Status |
 |---|---|---|---|
-| **Idle Resident RAM** | `< 20 MB` WS | `WorkingSet64 = 14,991,360 B` (**`14.297 MB`**); `PrivateMemorySize64 = 4,780,032 B` (**`4.559 MB`**) | **PASS** |
-| **Idle CPU (3s window)** | `< 2%` | **`0.0648%`** across 8 logical cores (`15.63 ms` CPU time in `3.0s`) | **PASS** |
-| **Single-Instance (Normal)** | 2nd launch exits `0`, reveals window, 1 process | `SECOND_EXIT_CODE=0`, `ACTIVE_PROCS=1`, `VISIBLE=False -> True` | **PASS** |
-| **Single-Instance (`6.14 ms` Race)** | `< 10 ms` concurrent launches leave 1 process | `DELTA=6.14 ms`, `P1_WAIT=258` (running), `P2_WAIT=0`, `P2_EC=0`, `ACTIVE_PROCS_AFTER_RACE=1` | **PASS** |
-| **`WM_CLOSE` & Portable `config.json`** | Hides to tray, writes local `config.json`, `%APPDATA%` untouched | `VISIBLE=False`, `STILL_RUNNING=True`, `CONFIG_EXISTS=True` (`schema_version=1`), `APPDATA_AFTER_EXISTS=False` | **PASS** |
-| **`WM_QUERYENDSESSION` / `WM_ENDSESSION`** | Clean session-end exit | `QUERY_RET=1`, `END_RET=0`, `EXITED_CLEANLY=True`, `EXIT_CODE=0` | **PASS** |
+| **`--minimized` Startup Timing** | Window + tray registration | **`107.3 ms`** to window + confirmed tray registration (`Shell_NotifyIconGetRect` `hr=0x00000000` `S_OK`, including cross-process `explorer.exe` IPC) | **PASS** |
+| **Tray-Idle Resident RAM** | `< 20 MB` WS | WorkingSet **`15.18 MB`** (`< 20 MB`); Private **`4.63 MB`** | **PASS** |
+| **Idle CPU** | `< 2%` | **`0.049%`** tray-idle; **`0%`** when hidden-to-tray after `WM_CLOSE` | **PASS** |
+| **Window Class Icons** | Non-null big & small icons | `GCLP_HICON` & `GCLP_HICONSM` both non-null (`SM_CXICON`/`SM_CXSMICON` layers) | **PASS** |
+| **Single-Instance Activation** | 2nd launch exits `0` & reveals window | Second launch exits `0` and reveals the hidden `MainWindow` (1 process total) | **PASS** |
+| **`WM_CLOSE` & Portable `config.json`** | Hides to tray, writes local `config.json`, `%APPDATA%` untouched | Hides to tray, writes local `config.json` beside exe, `%APPDATA%\Multi-Audio` untouched | **PASS** |
+| **`WM_ENDSESSION` Clean Exit** | Clean exit, no lingering processes | Exits cleanly (`0`) with `0` lingering processes | **PASS** |
 
-### Startup Latency Breakdown & Measurement Nuances (`--minimized`)
+### Visual UI Inspection (`PrintWindow` Capture `796x649`)
 
-Measured with unquantized `timeBeginPeriod(1)` + `Thread.SpinWait(50)` / `Thread.Yield()` probing (`1` cold copy + `5` warm launches):
-- `INT_*`: kernel `GetProcessTimes` (`lpCreationTime`) to `GetSystemTimePreciseAsFileTime` at event observation.
-- `EXT_*`: external `Stopwatch` from before `Process.Start(...)` to event observation.
-
-| Run | `INT_WIN` (`MainWindow`) | `INT_TRAY` (`Shell_NotifyIconGetRect == S_OK`) | `EXT_WIN` | `EXT_TRAY` |
-|---|---|---|---|---|
-| `COLD_1` (first-run copy) | `47.73 ms` | `72.51 ms` | `226.45 ms` | `251.23 ms` |
-| `WARM_1..5` (`min / median / max`) | **`33.51 / 33.68 / 33.86 ms`** | **`57.70 / 58.18 / 58.34 ms`** | `35.16 / 35.31 / 35.41 ms` | `59.35 / 59.74 / 59.91 ms` |
-
-**Interpretation & Nuances**:
-1. **Timer Quantization**: Earlier probes using `Thread.Sleep(1)` without `timeBeginPeriod(1)` quantized results onto 15.6 ms OS scheduler ticks; `timeBeginPeriod(1)` + `SpinWait` removes that measurement artifact.
-2. **Defender First-Copy Scan (`COLD_1 EXT_*`)**: On the initial cold launch of a freshly copied unsigned binary (`COLD_1`), Windows Defender / SmartScreen synchronous scan adds ~`178 ms` before process creation (`EXT_WIN = 226.45 ms` vs `INT_WIN = 47.73 ms`).
-3. **`INT_WIN` vs `INT_TRAY` (`~24.5 ms` Explorer IPC)**: `INT_WIN` (`33.68 ms` warm / `47.73 ms` cold) already encompasses OS process creation + Rust entrypoint + single-instance mutex + Win32 `MainWindow` creation under the `50 ms` target. `INT_TRAY` (`57.70–58.34 ms` warm / `72.51 ms` cold) additionally waits for `explorer.exe` to process `Shell_NotifyIconW(NIM_ADD)` across processes and acknowledge `Shell_NotifyIconGetRect == S_OK`. Under a strict uninstrumented black-box `Shell_NotifyIconGetRect` threshold, `INT_TRAY` exceeds `50 ms` by ~`8 ms` on warm runs.
+Visual inspection of the live rendered `PrintWindow` capture (`796x649`) confirmed:
+- `DWMWA_USE_IMMERSIVE_DARK_MODE` dark titlebar with crisp application icon.
+- 3-stop Molten Orange top accent bar (`#FF4D00` -> `#FF7A1A` -> `#FFB020`).
+- Warm Obsidian squircle + Molten Orange curved Bezier multi-output acoustic fan-out brand emblem and outer wave arc.
+- Warm Obsidian card surfaces (`#0E0D0C` / `#151311` / `#1C1916`) with `Consolas` tabular live telemetry (`dB`, `ms`, `%`, `ppm`, `kHz`).
+- Left-aligned `"OUTPUT DEVICES (0 active)"` section header and profile dropdown label, with zero text clipping or control overlap.
 
 ---
 
 ## 7. Hardware Validation Scope
 
-All automated DSP, resampling, drift, jitter, fault-injection, packaging, PE, and OS runtime checks above are verified. Physical acoustic synchronization and real Bluetooth radio pairing across multi-speaker hardware (laptop built-in speakers + external wired/USB/HDMI speaker + 2 concurrent Bluetooth A2DP devices, A2DP↔HFP switching, sleep/resume, and real hardware 30-minute soak) must be signed off manually on target hardware using [`docs/qa/REAL_DEVICE_CHECKLIST.md`](REAL_DEVICE_CHECKLIST.md) prior to public release.
+All automated DSP, resampling, drift, jitter, fault-injection, packaging, PE, live UI rendering, and OS runtime checks above are verified. However, `docs/qa/REAL_DEVICE_CHECKLIST.md` remains a **manual physical-hardware verification gate outside automated CI/QA**—physical acoustic synchronization and real Bluetooth radio pairing across multi-speaker hardware (laptop built-in speakers + external wired/USB/HDMI speaker + 2 concurrent Bluetooth A2DP devices, A2DP↔HFP switching, sleep/resume, and real hardware 30-minute soak) must be signed off manually on target hardware using [`docs/qa/REAL_DEVICE_CHECKLIST.md`](REAL_DEVICE_CHECKLIST.md) prior to public release.

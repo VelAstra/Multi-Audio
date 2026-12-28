@@ -268,8 +268,13 @@ pub struct SharedTelemetryTable {
 - **Offline Device Preservation**: If a `SinkConfig` in the active profile has an `endpoint_id` not currently present in `IMMDeviceEnumerator`, keep it in the UI list as `OfflineSaved` (never silently delete it from the user's preset) and auto-attach when `IMMNotificationClient` reports `DEVICE_STATE_ACTIVE`.
 - **Start with Windows**: Managed strictly via per-user registry key `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, value name `"Multi-Audio"`, value data `"\"C:\Path\To\Multi-Audio.exe\" --minimized"`. Toggling off deletes the value cleanly.
 
-### 6.4 Binary Artifact Naming Harmonization
+### 6.4 Binary Artifact Naming, Resource Embedding & Brand Assets
 - User-facing portable executable name: **`Multi-Audio.exe`** (`Cargo.toml` sets `[[bin]] name = "Multi-Audio"` so `cargo build --release --target x86_64-pc-windows-msvc` emits `target\x86_64-pc-windows-msvc\release\Multi-Audio.exe`).
+- `build.rs` embeds `assets/multi-audio.ico` (7 PNG-encoded layers: `16, 24, 32, 48, 64, 128, 256` px), `assets/app.manifest` (Per-Monitor V2 DPI, Common Controls v6, `asInvoker`), and `/DELAYLOAD` directives for 11 OS DLLs (`d2d1.dll`, `dwrite.dll`, `dwmapi.dll`, `uiautomationcore.dll`, `mmdevapi.dll`, `propsys.dll`, `avrt.dll`, `OLEAUT32.dll`, `ole32.dll`, `advapi32.dll`, `gdi32.dll`).
+- Brand and installer visual assets under `assets/` (generated via `scripts/generate-brand-assets.ps1`):
+  - `assets/logo.svg` & `assets/logo-banner.svg`: Vector brand mark and repository banner sharing the multi-output acoustic fan-out geometry on Warm Obsidian + 3-stop Molten Orange.
+  - `assets/multi-audio.ico`: 7-resolution Windows application/tray icon (`16..256` px).
+  - `assets/installer-sidebar.bmp` (`164x314`) & `assets/installer-header.bmp` (`55x55`): Custom Inno Setup 6 wizard artwork wired in `installer/multi-audio.iss`.
 - Release packaging (`scripts/package.ps1` and `.github/workflows/release.yml`) stages:
   - `dist/Multi-Audio.exe` (and versioned `dist/Multi-Audio-vX.Y.Z-win64-portable.exe`)
   - `dist/Multi-Audio-vX.Y.Z-win64-setup.exe` (Inno Setup 6 installer)
@@ -280,33 +285,41 @@ pub struct SharedTelemetryTable {
 ## 7. UI Wireframes, State Machine & Accessibility Contract
 
 ### 7.1 Main Control Window (Win32 + Direct2D/DirectWrite, Per-Monitor V2 DPI)
+
+- **Tactile Hardware Theme (`src/ui/theme.rs`, `src/ui/renderer.rs`)**:
+  - **Dark (`ThemeKind::Dark`)**: Warm Obsidian surfaces (`#0E0D0C` base, `#151311` header/footer, `#1A1714` status strip, `#1C1916` active cards, `#2E2823` borders) with a 3-stop Molten Orange gradient (`#FF4D00` → `#FF7A1A` → `#FFB020`).
+  - **Light (`ThemeKind::Light`)**: Warm Alabaster surfaces (`#F6F3EE` base, `#FFFFFF` header/cards, `#EFEAE2` status strip, `#DDD5CA` borders) with a 3-stop Molten Orange gradient (`#DC3E00` → `#E8530E` → `#FF8C1A`).
+  - **Immersive Dark Titlebar (`src/ui/window.rs`)**: `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` via delay-loaded `dwmapi.dll` synchronizes the native window caption bar with `ThemeKind::Dark`.
+  - **Brand Emblem & Tabular Telemetry (`src/ui/renderer.rs`)**: Header renders a Direct2D curved Bezier multi-output acoustic fan-out emblem on an obsidian squircle (`#1C1815` → `#0E0D0C`) matching `assets/logo.svg`, `assets/logo-banner.svg`, and `assets/multi-audio.ico`. `Segoe UI` renders UI labels/titles while `Consolas` (`mono_small`, `mono_center`, `mono_right`) renders all live numeric telemetry (`dB`, `ms`, `%`, `ppm`, `kHz`) without horizontal digit jitter.
+  - **Multi-Resolution Icons (`src/ui/tray.rs`, `src/ui/window.rs`)**: Window `hIcon` uses `SM_CXICON`/`SM_CYICON` (`load_app_icon_large()`), while `hIconSm` and `TrayManager` use `SM_CXSMICON`/`SM_CYSMICON` (`load_app_icon_small()`) from 7-layer `assets/multi-audio.ico`.
+
 ```text
 +-------------------------------------------------------------------------+
-| [Icon] Multi-Audio                     [Master Mute: OFF] [Hide] [Close]|
+| [FanOut] Multi-Audio                        [Master Mute] [Hide] [Close]|
 +-------------------------------------------------------------------------+
-| Capture: Process Loopback (Win11/20348+, Self-Excluded)   CPU:0.8% RAM:11|
+| (*) Capture: Process Loopback (Self-Excluded PID ...) | 48.0 kHz  -inf  |
 | Profile: [ 4-Device Living Room v ]  [Save] [New] [Delete]              |
 +-------------------------------------------------------------------------+
-| ACTIVE & SAVED OUTPUT DEVICES (4 active · 2 Bluetooth radio cushion)    |
+| OUTPUT DEVICES (4 active · 2 BT devices (concurrent radio jitter cushion))|
 |                                                                         |
 | +---------------------------------------------------------------------+ |
-| | [x] [SPK] Speakers (Realtek(R) Audio)           48kHz 2ch [ACTIVE]  | |
-| |     Vol: [========|---] 85%   [Mute]   Delay: [ 180 ms ] [-][+]     | |
-| |     Lvl: [||||||||||||||......^   ] -12.4 dB             +12 ppm    | |
+| | [x] [SPK] Speakers (Realtek(R) Audio)           48.0k 2ch  [ACTIVE] | |
+| |     Vol [========|---] 85%   [Mute]  Delay [-][ 180 ms ][+]         | |
+| |     Lvl [||||||||||||||......^   ] -12.4 dB         +12 ppm · 48%   | |
 | +---------------------------------------------------------------------+ |
-| | [x] [USB] USB-C / HDMI External Speaker         48kHz 2ch [ACTIVE]  | |
-| |     Vol: [==========|-] 100%  [Mute]   Delay: [ 180 ms ] [-][+]     | |
-| |     Lvl: [|||||||||||||||.....^   ] -10.1 dB              -4 ppm    | |
+| | [x] [USB] USB-C / HDMI External Speaker         48.0k 2ch  [ACTIVE] | |
+| |     Vol [==========|-] 100%  [Mute]  Delay [-][ 180 ms ][+]         | |
+| |     Lvl [|||||||||||||||.....^   ] -10.1 dB          -4 ppm · 49%   | |
 | +---------------------------------------------------------------------+ |
-| | [x] [BT ] WH-1000XM5 (Stereo) [A2DP]            44.1k 2ch [ACTIVE]  | |
-| |     Vol: [==========|-] 100%  [Mute]   Delay: [   0 ms ] [-][+]     | |
-| |     Lvl: [|||||||||||||||.....^   ] -10.1 dB             +85 ppm    | |
+| | [x] [BT ] WH-1000XM5 (Stereo)                   44.1k 2ch  [ACTIVE] | |
+| |     Vol [==========|-] 100%  [Mute]  Delay [-][   0 ms ][+]         | |
+| |     Lvl [|||||||||||||||.....^   ] -10.1 dB         +85 ppm · 52%   | |
 | +---------------------------------------------------------------------+ |
-| | [x] [BT ] AirPods Pro (Stereo) [A2DP]           48kHz 2ch [ACTIVE]  | |
-| |     Vol: [============] 120%  [Mute]   Delay: [  15 ms ] [-][+]     | |
-| |     Lvl: [||||||||||||||||....^   ]  -8.5 dB            -110 ppm    | |
+| | [x] [BT ] AirPods Pro (Stereo)                  48.0k 2ch  [ACTIVE] | |
+| |     Vol [============] 120%  [Mute]  Delay [-][  15 ms ][+]         | |
+| |     Lvl [||||||||||||||||....^   ]  -8.5 dB        -110 ppm · 50%   | |
 | +---------------------------------------------------------------------+ |
-| | [ ] [BT ] Bose QC (Hands-Free AG) [HFP 16kHz]   [!] HFP MONO MODE   | |
+| | [ ] [BT ] Bose QC (Hands-Free AG)               16.0k 1ch [HFP MONO]| |
 | +---------------------------------------------------------------------+ |
 |                                                                         |
 | [ ] Start with Windows (--minimized)   [x] Minimize to tray on close    |
@@ -324,28 +337,29 @@ pub struct SharedTelemetryTable {
 |   (*) 4-Device Living Room           |
 |   ( ) Dual Headphones                |
 | Devices >                            |
-|   [x] Speakers (Realtek Audio)       |
-|   [x] USB-C / HDMI External Speaker  |
-|   [x] WH-1000XM5 (Stereo)            |
-|   [x] AirPods Pro (Stereo)           |
+|   [x] [SPK] Speakers (Realtek Audio) |
+|   [x] [USB] USB-C / HDMI Speaker     |
+|   [x] [BT] WH-1000XM5 (Stereo)       |
+|   [x] [BT] AirPods Pro (Stereo)      |
 |--------------------------------------|
 | Exit Multi-Audio                     |
 +--------------------------------------+
 ```
 
 ### 7.3 Device Card UI State Machine
-Every device row renders one deterministic state badge and interactive affordance:
-1. **`ActiveStreaming`**: Green badge; enable checked; live RMS + decaying peak-hold meter animated at 30–60 Hz; drift ppm subtle indicator.
-2. **`Muted`**: Amber/gray badge (`MUTED`); volume slider preserved; meter silenced; `AUDCLNT_BUFFERFLAGS_SILENT` active.
-3. **`OfflineSaved`**: Dashed/dimmed row (`OFFLINE - SAVED IN PROFILE`); retains saved volume/delay; auto-transitions to `ActiveStreaming` when device reconnects; includes `[Remove from preset]` button.
-4. **`Reconnecting`**: Spinner/status (`RECONNECTING...`); exponential backoff active after `AUDCLNT_E_DEVICE_INVALIDATED`; peer sinks unaffected.
-5. **`BlockedByFeedbackGuard`**: Disabled toggle + warning badge (`BLOCKED: DEFAULT LOOPBACK SOURCE`); tooltip explains legacy fallback loopback cannot route to itself to avoid feedback.
-6. **`HfpQualityWarning`**: Notice badge (`HFP 16kHz MONO — MIC ACTIVE`); functional mono routing with warning that Windows switched the headset out of A2DP stereo.
-7. **`EmptyNoDevices`**: Empty-state banner when Windows reports zero active `eRender` devices (`"No active audio playback devices detected. Connect speakers or headphones."`).
-8. **`CaptureError`**: Top-level alert banner with HRESULT summary and `[Retry Capture]` button if Windows Audio Service (`Audiosrv`) restarts or capture initialization fails.
+Every device row renders one deterministic state badge and interactive affordance (`src/ui/renderer.rs`):
+1. **`ActiveStreaming`**: `ACTIVE` pill (`success` brush) + molten-orange left accent rail; enable checked; live RMS + decaying peak-hold meter animated at 30 Hz while visible; `Consolas` drift (`ppm`) and ring fill (`%`) telemetry.
+2. **`Muted`**: `MUTED` pill (`warning` brush); volume slider preserved; meter silenced; `AUDCLNT_BUFFERFLAGS_SILENT` active.
+3. **`OfflineSaved`**: `OFFLINE` pill on dimmed card; retains saved volume/delay; auto-transitions to `ActiveStreaming` when device reconnects; includes `[Remove]` button (`ControlId::DeviceRemoveOffline`).
+4. **`Reconnecting`**: `RECONNECTING` pill (`warning` brush); exponential backoff active after `AUDCLNT_E_DEVICE_INVALIDATED`; peer sinks unaffected.
+5. **`BlockedByFeedbackGuard`**: Disabled toggle + `BLOCKED (SRC)` pill (`danger` brush); row 3 displays `"Blocked by Self-Routing Feedback Guard (cannot route legacy loopback back into default capture source)"`.
+6. **`HfpQualityWarning`**: `HFP MONO` pill (`warning` brush); functional mono routing with notice that Windows switched the headset out of A2DP stereo.
+7. **`Starting` / `Inactive` / `DeviceError`**: `STARTING`, `OFF`, or `ERROR` pill matching live `SinkRuntimeState`.
+8. **`EmptyNoDevices`**: Empty-state banner when Windows reports zero active `eRender` devices (`"No active audio playback devices detected. Connect speakers or headphones."`).
+9. **`CaptureError`**: Top-level status banner (`"Capture Error (0x...): Windows audio capture stopped. Click Retry Capture."`) with `[Retry Capture]` button if Windows Audio Service (`Audiosrv`) restarts or capture initialization fails.
 
 ### 7.4 Accessibility & Display Contract
-- **Keyboard Navigation**: Full `Tab` / `Shift+Tab` traversal across Master Mute -> Profile selector -> each Device Card (Enable checkbox -> Volume slider -> Mute button -> Delay `-`/`+`/numeric input) -> Settings checkboxes. `Left`/`Right` arrows adjust sliders by `1%` (`1 ms`), `PageUp`/`PageDown` by `10%` (`10 ms`); `Space`/`Enter` toggles buttons/checkboxes; `Ctrl+M` toggles Master Mute; `Esc` hides window to tray.
+- **Keyboard Navigation**: Full `Tab` / `Shift+Tab` traversal across Master Mute -> Profile selector -> each Device Card (Enable checkbox -> Volume slider -> Mute button -> Delay `-`/`+`/bar) -> Settings checkboxes. `Left`/`Right` arrows adjust sliders by `1%` (`1 ms`), `PageUp`/`PageDown` by `10%` (`10 ms`); `Space`/`Enter` toggles buttons/checkboxes; `Ctrl+M` toggles Master Mute; `Esc` hides window to tray.
 - **Visible Focus Rings**: 2px high-contrast keyboard focus outline drawn in Direct2D whenever focus moves via keyboard.
-- **High Contrast Support**: Query `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` and handle `WM_THEMECHANGED` / `WM_SYSCOLORCHANGE` to switch Direct2D brushes automatically to Windows `COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`, and `COLOR_GRAYTEXT`.
+- **High Contrast Support (`ThemeKind::HighContrast`)**: Query `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` and handle `WM_THEMECHANGED` / `WM_SYSCOLORCHANGE` to bypass all custom palettes and gradient overrides, reading Windows `GetSysColor` directly (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT`, `COLOR_BTNFACE`, and `COLOR_GRAYTEXT`).
 - **Screen Reader Support (UIA / MSAA)**: Expose `IRawElementProviderSimple` / `IAccessible` names, roles, toggle states, and range values (e.g., `"WH-1000XM5 Stereo Volume, Slider, 100%"`, `"Speakers Realtek Delay Offset, 180 milliseconds"`) so Narrator and NVDA announce every custom Direct2D control accurately.

@@ -46,7 +46,7 @@ Multi-Audio (`v0.1.0`) is a native Windows 10/11 desktop utility that captures l
 
 ## Architecture & Footprint Summary
 
-Multi-Audio is written in **Rust (`x86_64-pc-windows-msvc`)** using **`windows` (`windows-rs`)**, **WASAPI**, **Direct2D / DirectWrite**, and **Win32** with static CRT linking (`+crt-static`) and delay-loaded OS DLLs (`d2d1.dll`, `dwrite.dll`, `uiautomationcore.dll`, `mmdevapi.dll`, `propsys.dll`, `avrt.dll`, `ole32.dll`, `OLEAUT32.dll`, `advapi32.dll`, `gdi32.dll`).
+Multi-Audio is written in **Rust (`x86_64-pc-windows-msvc`)** using **`windows` (`windows-rs`)**, **WASAPI**, **Direct2D / DirectWrite**, and **Win32** with static CRT linking (`+crt-static`), `DWMWA_USE_IMMERSIVE_DARK_MODE` dark titlebar support, Warm Obsidian / Warm Alabaster + 3-stop Molten Orange hardware styling (`Consolas` tabular live telemetry), and 11 delay-loaded OS DLLs (`d2d1.dll`, `dwrite.dll`, `dwmapi.dll`, `uiautomationcore.dll`, `mmdevapi.dll`, `propsys.dll`, `avrt.dll`, `ole32.dll`, `OLEAUT32.dll`, `advapi32.dll`, `gdi32.dll`).
 
 - **Strict COM & Real-Time Thread Isolation**:
   - **UI / Tray Thread (`STA`)**: Win32 message pump, Direct2D rendering, `Shell_NotifyIconW`, config persistence, and UIA. Never holds WASAPI pointers.
@@ -63,8 +63,9 @@ Multi-Audio is written in **Rust (`x86_64-pc-windows-msvc`)** using **`windows` 
 
 | Metric | Target Budget | v0.1.0 Measured / Verified |
 |---|---|---|
-| **Portable `.exe` (`Multi-Audio.exe`)** | `< 5 MB` | **~0.61 MB** (`643,584` bytes, LTO + stripped + static CRT) |
-| **Windows Installer (`...-win64-setup.exe`)** | `< 6 MB` | **~2.27 MB** (`2,377,580` bytes, Inno Setup 6 LZMA2) |
+| **Portable `.exe` (`Multi-Audio.exe`)** | `< 5 MB` | **~0.61 MB** (`644,608` bytes, LTO + stripped + static CRT) |
+| **Versioned Portable (`Multi-Audio-v0.1.0-win64-portable.exe`)** | `< 5 MB` | **~0.61 MB** (`644,608` bytes, identical binary) |
+| **Windows Installer (`Multi-Audio-v0.1.0-win64-setup.exe`)** | `< 6 MB` | **~2.27 MB** (Inno Setup 6 LZMA2, approximate) |
 | **Idle Resident RAM** | `< 20 MB` | **~14.3 MB** working set (`~4.6 MB` private bytes) |
 | **Idle / Steady-State CPU** | `< 2%` | **~0.06%** idle (`0.0648%` over 3s) |
 | **Startup Latency** | `< 50 ms` | **~33.7 ms** warm `MainWindow` (`47.7 ms` first-run internal `MainWindow`, `~58 ms` including Explorer `Shell_NotifyIconGetRect` IPC) |
@@ -122,18 +123,18 @@ Bluetooth audio codecs (SBC, AAC, aptX, LDAC) inherently add **~120–250 ms** o
 - Windows exposes two endpoints for many Bluetooth headsets:
   - **`Headphones (... Stereo)` — A2DP**: High-quality `44.1 / 48 kHz` stereo playback. **Always use this endpoint for music, movies, and games.**
   - **`Headset (... Hands-Free AG Audio)` — HFP**: Bidirectional telephony profile limited to **`8 / 16 kHz` mono**.
-- If a voice call app, browser tab, or **Windows Sound Settings → Recording** opens the headset's Bluetooth microphone, Windows switches the Bluetooth link into HFP mode and lowers audio bandwidth. Multi-Audio keeps routing safely and displays an **`HFP`** quality warning badge—close the app using the Bluetooth microphone (or switch Windows' default microphone to your laptop/USB mic) to restore A2DP stereo.
+- If a voice call app, browser tab, or **Windows Sound Settings → Recording** opens the headset's Bluetooth microphone, Windows switches the Bluetooth link into HFP mode and lowers audio bandwidth. Multi-Audio keeps routing safely and displays an **`HFP MONO`** quality warning badge—close the app using the Bluetooth microphone (or switch Windows' default microphone to your laptop/USB mic) to restore A2DP stereo.
 
 ---
 
 ## Troubleshooting
 
-- **A device shows `BLOCKED: DEFAULT LOOPBACK SOURCE` (Feedback Guard)**:
+- **A device shows `BLOCKED (SRC)` (Self-Routing Feedback Guard)**:
   - On **Windows 10 builds `19041–19045`**, Process Loopback is unavailable, so Multi-Audio falls back to default-endpoint loopback. Routing audio back into the same endpoint being captured would cause an immediate feedback loop, so Multi-Audio blocks that endpoint with the Self-Routing Feedback Guard.
   - **Fix**: Set your Windows default playback device to a different/unused output (or upgrade to Windows 10 `20348+` / Windows 11, where PID-excluded Process Loopback lets you route to *every* endpoint including the default device).
 - **Capture error banner (`Retry Capture`) or silent output after Windows Audio service restart**:
   - Click **Retry Capture** in the top banner. Multi-Audio also monitors `IMMNotificationClient` and automatically reconnects individual sinks with exponential backoff if a device invalidates (`AUDCLNT_E_DEVICE_INVALIDATED`) or Bluetooth powers off/on.
-- **Bluetooth audio sounds muffled / mono (`HFP` warning badge)**:
+- **Bluetooth audio sounds muffled / mono (`HFP MONO` warning badge)**:
   - Windows switched the headset to Hands-Free Profile (`16 kHz` mono) because an app opened its microphone. Change your communications/input mic in Windows Settings or Discord/Teams to a non-Bluetooth microphone, or disable the Hands-Free Telephony service/endpoint if you do not need the headset mic.
 - **System tray icon disappeared after Windows Explorer crashed or restarted**:
   - Multi-Audio listens for Windows' `TaskbarCreated` message and automatically re-registers its tray icon within a moment of Explorer restarting.
@@ -157,7 +158,7 @@ Bluetooth audio codecs (SBC, AAC, aptX, LDAC) inherently add **~120–250 ms** o
 # 1. Audit local toolchain & environment
 .\scripts\check-env.ps1
 
-# 2. Run formatting, clippy (-D warnings), unit, integration, and speaker-less audio simulation tests
+# 2. Run formatting, clippy (-D warnings), and all 51 unit, integration, and speaker-less audio simulation tests
 .\scripts\test.ps1
 
 # 3. Build optimized release Multi-Audio.exe
@@ -175,7 +176,13 @@ Bluetooth audio codecs (SBC, AAC, aptX, LDAC) inherently add **~120–250 ms** o
 Multi Audio/
 ├── .cargo/                   # Static CRT (+crt-static) target configuration
 ├── .github/workflows/        # CI gates (ci.yml) & tag-triggered release packaging (release.yml)
-├── assets/                   # Multi-resolution app icon (multi-audio.ico) & DPI/asInvoker manifest
+├── assets/                   # Vector logos (logo.svg, logo-banner.svg), 7-layer icon (multi-audio.ico), installer BMPs, & DPI/asInvoker manifest
+│   ├── app.manifest
+│   ├── installer-header.bmp
+│   ├── installer-sidebar.bmp
+│   ├── logo-banner.svg
+│   ├── logo.svg
+│   └── multi-audio.ico
 ├── docs/                     # PRD, Architecture, ADRs (0001–0004), QA strategy & checklist, Release docs
 ├── installer/                # Inno Setup 6 script (multi-audio.iss)
 ├── scripts/                  # PowerShell audit, test, build, and packaging helpers
