@@ -127,7 +127,6 @@ jobs:
   rust-build-and-test:
     name: Rust Format, Clippy, Test, Package & Footprint Gate (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    if: hashFiles('Cargo.toml') != ''
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
