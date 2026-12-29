@@ -147,23 +147,10 @@ jobs:
           name: multi-audio-linux-x86_64
           path: release-assets
 
-      - name: Generate combined SHA256SUMS.txt
-        run: |
-          set -euo pipefail
-          cd release-assets
-          rm -f SHA256SUMS-linux.txt SHA256SUMS.txt
-          sha256sum Multi-Audio.exe Multi-Audio-v*-win64-portable.exe Multi-Audio-v*-win64-setup.exe Multi-Audio-v*-linux-x86_64.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/Multi-Audio.exe
-            release-assets/Multi-Audio-v*-win64-portable.exe
             release-assets/Multi-Audio-v*-win64-setup.exe
             release-assets/Multi-Audio-v*-linux-x86_64.tar.gz
-            release-assets/SHA256SUMS.txt
-            release-assets/LICENSE
-            release-assets/README.md
           generate_release_notes: true
