@@ -1,8 +1,6 @@
-# `src/app/` — Application Entrypoint & Wiring (Placeholder)
+# `src/app/` — Application Entrypoint & Lifecycle (`v0.1.0`)
 
-> **Phase 0 Placeholder** — No `.rs` source files exist yet.
-
-## Planned Responsibilities
-- **Process Entrypoint**: Win32 GUI subsystem entrypoint (`#![windows_subsystem = "windows"]` in release) with panic hook diagnostics.
-- **Single-Instance Guard**: Named Windows mutex preventing duplicate tray processes and focusing the existing window on relaunch.
-- **Bridge**: Non-blocking command and atomic telemetry channels connecting `src/ui/` to `src/audio_engine/`.
+## Implemented Modules
+- **`mod.rs`**: `run()` orchestration wiring config persistence, `AudioEngine` startup, tray/UI event loop, preset switching, and clean shutdown.
+- **`single_instance.rs`**: Named Windows mutex (`Local\VelAstra.MultiAudio.Singleton`) preventing duplicate tray processes and activating the existing window via registered message on relaunch.
+- **`startup.rs`**: Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` `"Start with Windows"` (`--minimized`) management without UAC elevation.

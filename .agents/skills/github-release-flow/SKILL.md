@@ -21,7 +21,7 @@ Before preparing a PR, tag, or release, review:
 ## 1. Local Authorization Guard (Non-Negotiable)
 
 - **Never** run `git push`, `git tag` + push, or `gh release create` unless the user has explicitly asked to push or publish.
-- During local development or Phase-0 bootstrap, prepare clean local Conventional Commits on `main` (or feature branches) and report `git status` / `git log` so the user can review before pushing.
+- During local development, prepare clean local Conventional Commits on `main` (or feature branches) and report `git status` / `git log` so the user can review before pushing.
 
 ## 2. Pre-PR Engineering Review Checklist
 
@@ -33,20 +33,20 @@ Verify every item before opening or approving a PR targeting `main`:
 | **GPL-3.0 Compliance** | `LICENSE` untouched; any new crates in `Cargo.toml`/`Cargo.lock` use GPL-3.0-compatible licenses (`MIT`, `Apache-2.0`, `BSD-*`, `ISC`, `Zlib`, `MPL-2.0`) |
 | **Real-Time Audio Safety** | Audio render/capture callbacks contain zero heap allocations, zero blocking I/O, zero `Mutex`/`RwLock`, zero logging, and zero `unwrap()`/`panic!()` |
 | **WASAPI Multi-Device** | `IAudioClient` shared-mode event-driven baseline preserved; self-routing loopback guard intact; per-sink `AUDCLNT_E_DEVICE_INVALIDATED` isolation verified; BT A2DP/HFP & 2+ BT jitter buffering handled |
-| **Automated Gates** | Phase-0 checks (`scripts/*.ps1`) pass; when `Cargo.toml` exists: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and release `.exe` build pass on `windows-latest` |
+| **Automated Gates** | Repository sanity checks (`scripts/*.ps1`, `SKILL.md` frontmatter) and `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and release `.exe` (`< 5 MB`) build pass on `windows-latest` |
 
 ## 3. CI Workflow Contract (`.github/workflows/ci.yml`)
 
 Ensure CI maintains two clear tiers on `windows-latest`:
-1. **Phase-0 Sanity Job (Always Runs)**:
+1. **Repository Sanity Job (`phase0-sanity`, Always Runs)**:
    - Verifies required directories (`docs/prd`, `docs/architecture`, `docs/adr`, `docs/qa`, `docs/release`, `src`, `tests`, `scripts`, `.github/workflows`) and required root files (`LICENSE`, `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `AGENTS.md`).
    - Validates PowerShell AST syntax for all `scripts/*.ps1` files.
    - Validates YAML frontmatter in `.agents/skills/*/SKILL.md` (`name` matches directory, `description <= 1024` chars, `license: GPL-3.0`, quoted `version: "1.0.0"`).
-2. **Rust Build & Test Job (Runs when `Cargo.toml` exists)**:
+2. **Rust Build & Test Job (`rust-build-and-test`)**:
    - `cargo fmt --check`
    - `cargo clippy --all-targets -- -D warnings`
-   - `cargo test --all-targets`
-   - `cargo build --release --target x86_64-pc-windows-msvc`
+   - `cargo test` (via `scripts/test.ps1`)
+   - `cargo build --release --target x86_64-pc-windows-msvc` and `scripts/package.ps1` (`dist\Multi-Audio.exe < 5 MB` + `SHA256SUMS.txt`)
 
 ## 4. Semantic Versioning & Release Execution Flow
 
@@ -58,11 +58,11 @@ Follow `MAJOR.MINOR.PATCH` (`vX.Y.Z`, pre-releases `vX.Y.Z-rc.N`):
    - Bump `version` in `Cargo.toml` (and `VS_VERSION_INFO` / installer script if applicable).
    - Commit locally: `chore(release): prepare vX.Y.Z`.
 2. **Build & Checksum Verification**:
-   - Run `"scripts\test.ps1"`, `"scripts\build.ps1"`, and `"scripts\package.ps1"`.
+   - Run `.\scripts\test.ps1`, `.\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc`, and `.\scripts\package.ps1 -Target x86_64-pc-windows-msvc`.
    - Verify staged artifacts in `dist/`:
-     - `MultiAudio-vX.Y.Z-win64-portable.exe` (`< 5 MB`)
-     - Optional `MultiAudio-vX.Y.Z-win64-setup.exe` / `.msi`
-     - `SHA256SUMS.txt` generated via `Get-FileHash -Algorithm SHA256` with relative filenames.
+     - `Multi-Audio.exe` and `Multi-Audio-vX.Y.Z-win64-portable.exe` (`< 5 MB`, identical SHA-256)
+     - Optional `Multi-Audio-vX.Y.Z-win64-setup.exe` (Inno Setup 6)
+     - `SHA256SUMS.txt` generated via `Get-FileHash -Algorithm SHA256` (UTF-8 without BOM) with relative filenames.
 3. **Tag & Publish (Only After Explicit User Approval)**:
    - Push `main` and annotated tag `vX.Y.Z` (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`).
    - Let `.github/workflows/release.yml` build, sign (if secrets configured), checksum, and create the GitHub Release, **or** publish via `gh release create vX.Y.Z ... --verify-tag --notes-file ...`.

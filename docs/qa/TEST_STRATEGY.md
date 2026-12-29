@@ -47,7 +47,7 @@ Before tagging a release (`vX.Y.Z`), verify on a physical Windows 10/11 laptop:
 ## 4. Automated Verification Gates
 
 Run via `.\scripts\test.ps1` and `.github/workflows/ci.yml`:
-1. Phase-0 repository structure & PowerShell AST checks (always active).
-2. `cargo fmt --check` (once `Cargo.toml` exists).
-3. `cargo clippy --all-targets -- -D warnings` (once `Cargo.toml` exists).
-4. `cargo test` covering unit, integration, and `audio_sim` suites (once `Cargo.toml` exists).
+1. Repository structure, `LICENSE`, PowerShell AST, and `.agents/skills/*/SKILL.md` frontmatter checks.
+2. `cargo fmt --check`.
+3. `cargo clippy --all-targets -- -D warnings`.
+4. `cargo test` covering crate library, `tests/unit`, `tests/integration`, and speaker-less `tests/audio_sim` suites.

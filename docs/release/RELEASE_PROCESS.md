@@ -13,8 +13,8 @@ Multi-Audio follows **Semantic Versioning 2.0.0** (`vMAJOR.MINOR.PATCH`, e.g., `
 
 Target profile requirements in `Cargo.toml` and `build.rs`:
 - **Profile**:
-  - `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`.
-  - Target `.exe` size: **< 5 MB** (expected ~1.5 – 3.5 MB).
+  - `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, plus `+crt-static` in `.cargo/config.toml`.
+  - Target `.exe` size: **< 5 MB** (`~0.61 MB` measured for `v0.1.0`).
 - **Subsystem**: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in release builds so launching `Multi-Audio.exe` from Explorer or Startup never flashes a console window.
 - **Win32 Resource Embedding (`rc.exe` via `winresource` + Windows SDK `10.0.26100.0`)**:
   - Multi-resolution application icon (`assets/multi-audio.ico`: 16, 24, 32, 48, 256 px).

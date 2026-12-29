@@ -68,7 +68,7 @@ Before pushing a branch or marking a PR ready for review, run:
 .\scripts\build.ps1
 ```
 
-Once `Cargo.toml` is introduced in Phase 1, these scripts enforce:
+These scripts enforce:
 1. `cargo fmt --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test` (unit, integration, and speaker-less audio simulation harness)

@@ -1,7 +1,7 @@
 # Automated QA & Verification Report — Multi-Audio `v0.1.0`
 
-**Date**: `2026-12-28`  
-**Verified Code / Build Commit**: `08b08dcd918ebfe9c6750c30d57fded805ab08cf` (`08b08dc`, built on top of `d4c7cd3` / `e46fde9` / `a11fc3a` / `bfce4ed` / `50b6dd5`)  
+**Date**: `2026-12-29`  
+**Verified Baseline**: `main` post-`17a5767` remediation (`2026-12-29`)  
 **Target**: `x86_64-pc-windows-msvc`  
 **Test Strategy Reference**: [`docs/qa/TEST_STRATEGY.md`](TEST_STRATEGY.md)  
 **Manual Hardware Gate**: [`docs/qa/REAL_DEVICE_CHECKLIST.md`](REAL_DEVICE_CHECKLIST.md)
@@ -10,9 +10,9 @@
 
 ## 1. Executive Summary & Environment
 
-All automated build, lint, static-analysis, unit, integration, speaker-less audio simulation, PE/resource packaging, live UI visual rendering, idle resource, single-instance, config persistence, and clean-exit checks for **Multi-Audio `v0.1.0`** passed on commit `08b08dc` with **zero compiler/clippy/linker warnings** and **51/51 tests passing**.
+All automated build, lint, static-analysis, unit, integration, speaker-less audio simulation, PE/resource packaging, live UI visual rendering (default and minimum `640x460` sizes), idle resource, single-instance, config persistence, and clean-exit checks for **Multi-Audio `v0.1.0`** passed on `main` post-`17a5767` remediation with **zero compiler/clippy/linker warnings** and **53/53 tests passing**.
 
-On isolated `--minimized` live runtime probing (`portable.flag`), `Multi-Audio.exe` reached window creation plus confirmed Explorer tray registration (`Shell_NotifyIconGetRect` `hr=0x00000000` `S_OK`) in `107.3 ms`, held `15.18 MB` working set (`4.63 MB` private) and `0.049%` CPU while tray-idle (`0%` CPU after `WM_CLOSE` hide-to-tray), passed `PrintWindow` (`796x649`) visual inspection of the Warm Obsidian + 3-stop Molten Orange hardware UI, and exited cleanly (`0`) on `WM_ENDSESSION`.
+On isolated `--minimized` live runtime probing (`portable.flag`), `Multi-Audio.exe` reached confirmed Explorer tray registration (`Shell_NotifyIconGetRect` `hr=0x00000000` `S_OK`) in `241 ms`, held `15.3 MB` working set (`4.6 MB` private) while tray-idle, passed `PrintWindow` visual inspection at both default (`796x649`) and minimum (`640x460`) sizes, and exited cleanly (`0`) on `WM_ENDSESSION` with `0` dangling processes.
 
 ### Verified Toolchain & Host Environment
 
@@ -32,11 +32,11 @@ On isolated `--minimized` live runtime probing (`portable.flag`), `Multi-Audio.e
 | Gate Command | Outcome | Key Metrics |
 |---|---|---|
 | `.\scripts\check-env.ps1` | **PASS** (exit `0`) | All required Rust, MSVC, Windows SDK, and Inno Setup 6 tools verified. |
-| `.\scripts\test.ps1` | **PASS** (exit `0`) | `cargo fmt --check` clean; `cargo clippy --all-targets -- -D warnings` **0 warnings**; **0** `LNK4199` linker warnings; **`51/51` tests passed** (`9` lib + `26` unit + `8` integration + `8` audio_sim, `0` failed, `0` ignored). |
-| `.\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`) | Release LTO + stripped binary built cleanly. |
-| `.\scripts\package.ps1 -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`) | Staged `Multi-Audio.exe`, `Multi-Audio-v0.1.0-win64-portable.exe`, `Multi-Audio-v0.1.0-win64-setup.exe`, `LICENSE`, `README.md`, and BOM-free `SHA256SUMS.txt`. |
+| `.\scripts\test.ps1` | **PASS** (exit `0`) | `cargo fmt --check` clean; `cargo clippy --all-targets -- -D warnings` **0 warnings**; **0** `LNK4199` linker warnings; **`53/53` tests passed** (`9` lib + `28` unit + `8` integration + `8` audio_sim, `0` failed, `0` ignored). |
+| `.\scripts\build.ps1 -Profile release -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`) | Release LTO + stripped binary built cleanly (`37.67s`). |
+| `.\scripts\package.ps1 -Target x86_64-pc-windows-msvc` | **PASS** (exit `0`) | Staged `Multi-Audio.exe`, `Multi-Audio-v0.1.0-win64-portable.exe`, `Multi-Audio-v0.1.0-win64-setup.exe` (Inno Setup `6.7.3`), `LICENSE`, `README.md`, and BOM-free `SHA256SUMS.txt`. |
 
-### Test Breakdown (`51/51` Passed)
+### Test Breakdown (`53/53` Passed)
 
 - **Crate library unit tests (`src/lib.rs`)**: `9 passed, 0 failed`
   - Canonical Process Loopback & PCM `i16` format parsing (`audio_engine::com::tests`)
@@ -44,7 +44,7 @@ On isolated `--minimized` live runtime probing (`portable.flag`), `Multi-Audio.e
   - Config deduplication & clamping (`core::config::tests`)
   - Fan-out + sink DSP smoke test (`core::pipeline::tests`)
   - PI drift convergence at `350 ppm` and `+33%` initial fill excess, plus resampler THD+N across all rates (`core::resampler::tests`)
-- **Unit suite (`tests/unit.rs`)**: `26 passed, 0 failed`
+- **Unit suite (`tests/unit.rs`)**: `28 passed, 0 failed`
 - **Integration suite (`tests/integration.rs`)**: `8 passed, 0 failed`
 - **Speaker-less audio simulation (`tests/audio_sim.rs`)**: `8 passed, 0 failed`
 
@@ -79,13 +79,13 @@ Deterministic simulation runs in [`tests/audio_sim/scenarios.rs`](../../tests/au
   - Adversarial capture inputs (`NaN`, `±Inf`, denormals, `±1.0`) at `200%` volume with `dst_frames = 0`, `1`, and `4096` (`> CHUNK_FRAMES = 512`).
   - Extreme decimation stability (`192 kHz -> 16 kHz` with `-350 ppm` drift and `192 kHz -> 8 kHz`) over 30s with `0` overruns/underruns.
 
-### Unit Suite (`tests/unit/` — `26/26` Passed)
+### Unit Suite (`tests/unit/` — `28/28` Passed)
 
 - **Ring Buffer** (`ring_buffer.rs`): `rtrb` wrap-around integrity across odd batch sizes (`5,000` frames, zero loss) and full/empty boundary errors.
 - **DSP** (`dsp_tests.rs`): `sanitize_sample` (`NaN`/`±Inf`/subnormals/`-0.0`), `soft_clip` (`[-0.85, 0.85]` unity pass, `±100.0` clamped to `[-1.0, 1.0]`), `ChannelMatrix` (`1<->2`, `5.1/7.1 -> 2` ITU-R BS.775 without clipping, `2 -> 5.1/7.1`), `normalize_capture_to_stereo` (`I16`, `I24Packed`, `I32`, `F32`, zero-channel guard), `GainRamp` zipper-free `10 ms` slew, `DelayLine` exact sample delays (`0/10/180/500 ms`) & smooth slew, and `MeterBallistics` (`~15 dB/s` decay to `-90.0 dBFS`).
 - **Config Persistence** (`config_tests.rs`): `portable.flag` vs `%APPDATA%\Multi-Audio\config.json` path resolution, atomic `.tmp` + `rename` round-trip, offline saved-device preservation, `.corrupt` backup recovery, and case-insensitive last-wins sink deduplication + clamping (`200%` / `500 ms`).
 - **Telemetry Atomics** (`telemetry_tests.rs`): Round-trip across all 9 `SinkRuntimeState` variants (including `AUDCLNT_E_DEVICE_INVALIDATED`) and atomic clamping/master telemetry.
-- **UI & Startup Regressions** (`ui_regression_tests.rs`): `TrayMenuModel::from_state` borrow release before telemetry sync, UIA root/child `ProviderOptions_UseComThreading` + `ProviderOptions_ServerSideProvider` COM threading, case-insensitive offline/reconnect/slot-exhaustion `UiState` transitions, `format_startup_command` quoting + `\\?\` prefix stripping, and `ThemePalette::dark()` / `ThemePalette::light()` 3-stop Molten Orange gradient stops + `ThemePalette::high_contrast()` `COLOR_HIGHLIGHT` fallback verification.
+- **UI & Startup Regressions** (`ui_regression_tests.rs`): `TrayMenuModel::from_state` borrow release before telemetry sync, UIA root/child `ProviderOptions_UseComThreading` + `ProviderOptions_ServerSideProvider` COM threading, case-insensitive offline/reconnect/slot-exhaustion `UiState` transitions, `format_startup_command` quoting + `\\?\` prefix stripping, `ThemePalette::dark()` / `ThemePalette::light()` 3-stop Molten Orange gradient stops + `ThemePalette::high_contrast()` `COLOR_HIGHLIGHT` fallback verification, and layout non-overlap regression checks (`renderer_status_strip_rects_preserve_gutter_and_bounds_across_widths` and `renderer_devices_header_rects_preserve_gutter_and_bounds_across_widths` across `640 DIP` and wider widths).
 - **Unit Boundary Probes** (`unit/boundary_probes.rs`): Extreme resampler sample-rate pairs (`8 kHz .. 192 kHz`, ratios `1/24 .. 24`), rapid `0 <-> 500 ms` `DelayLine` toggling across `8 / 48 / 192 kHz`, Unicode/whitespace config sanitization, and case-insensitive Unicode Feedback Guard checks.
 
 ---
@@ -96,9 +96,9 @@ Deterministic simulation runs in [`tests/audio_sim/scenarios.rs`](../../tests/au
 
 | Artifact | Size (Bytes) | Size (MB) | SHA-256 (Verified Match) |
 |---|---|---|---|
-| `Multi-Audio.exe` | `644,608` | `0.615 MB` (`< 5 MB`) | `695b89a917c5a58c77e2a7189e6e48fbbf53ec2d29c000ef7ce2f792332eccb0` |
-| `Multi-Audio-v0.1.0-win64-portable.exe` | `644,608` | `0.615 MB` (`< 5 MB`) | `695b89a917c5a58c77e2a7189e6e48fbbf53ec2d29c000ef7ce2f792332eccb0` |
-| `Multi-Audio-v0.1.0-win64-setup.exe` | `2,383,346` | `2.273 MB` (`< 6 MB`) | `9dc942e77ede99953ba673ca653a457b8dda5b49f7e3104399b7bcf9a0171ea1` |
+| `Multi-Audio.exe` | `644,608` | `0.615 MB` (`< 5 MB`) | `1befc255cec3c298ffa33ea3ddd3d2931f693f1728056483c8167a33e76bc496` |
+| `Multi-Audio-v0.1.0-win64-portable.exe` | `644,608` | `0.615 MB` (`< 5 MB`) | `1befc255cec3c298ffa33ea3ddd3d2931f693f1728056483c8167a33e76bc496` |
+| `Multi-Audio-v0.1.0-win64-setup.exe` | `2,383,608` | `2.273 MB` (`< 6 MB`) | `42efe9c1ba27ba1925b5c908aeb4cea850da3eb21faf3508232ca132eae376d8` |
 | `SHA256SUMS.txt` | `290` | `0.0003 MB` | UTF-8 without BOM, all 3 hashes verified |
 | `dist/README.md` / `dist/LICENSE` | `16,783` / `35,823` | `0.0160` / `0.0342` | Included in `dist/` and Inno Setup payload |
 
@@ -111,7 +111,7 @@ Deterministic simulation runs in [`tests/audio_sim/scenarios.rs`](../../tests/au
   - `OLEAUT32.dll`, `ole32.dll`, `avrt.dll`, `mmdevapi.dll`, `propsys.dll`, `advapi32.dll`, `uiautomationcore.dll`, `d2d1.dll`, `dwrite.dll`, `dwmapi.dll`, `gdi32.dll`.
 - **Embedded Win32 Resources**:
   - `assets/multi-audio.ico`: `7` PNG-encoded 32-bpp icon layers (`16x16`, `24x24`, `32x32`, `48x48`, `64x64`, `128x128`, `256x256`).
-  - `RT_GROUP_ICON` (`#1`), `RT_VERSION` (`FileVersion=0.1.0`, `ProductVersion=0.1.0`, `OriginalFilename=Multi-Audio.exe`, `LegalCopyright=GPL-3.0`), `RT_MANIFEST` (`1,750` bytes declaring `asInvoker`, Common Controls v6, `PerMonitorV2`, and `longPathAware`).
+  - `RT_GROUP_ICON` (`#1`), `RT_VERSION` (`FileVersion=0.1.0`, `ProductVersion=0.1.0`, `OriginalFilename=Multi-Audio.exe`, `LegalCopyright=GPL-3.0`), `RT_MANIFEST` (`1,748` bytes declaring `asInvoker`, Common Controls v6, `PerMonitorV2`, and `longPathAware`).
 
 ---
 
@@ -123,22 +123,22 @@ Executed in an isolated temporary directory with `portable.flag` present (cleane
 
 | Check | Threshold | Measured Result | Status |
 |---|---|---|---|
-| **`--minimized` Startup Timing** | Window + tray registration | **`107.3 ms`** to window + confirmed tray registration (`Shell_NotifyIconGetRect` `hr=0x00000000` `S_OK`, including cross-process `explorer.exe` IPC) | **PASS** |
-| **Tray-Idle Resident RAM** | `< 20 MB` WS | WorkingSet **`15.18 MB`** (`< 20 MB`); Private **`4.63 MB`** | **PASS** |
-| **Idle CPU** | `< 2%` | **`0.049%`** tray-idle; **`0%`** when hidden-to-tray after `WM_CLOSE` | **PASS** |
+| **Visible GUI Startup** | Window + tray registration | **`458 ms`** to visible `MainWindow` (`DPI=96`; `WorkingSet64 = 42.58 MB`, `PrivateMemorySize64 = 20.88 MB`) | **PASS** |
+| **`--minimized` Startup Timing** | Window + tray registration | **`241 ms`** to confirmed tray registration (`Shell_NotifyIconGetRect` `hr=0x00000000` `S_OK`, including cross-process `explorer.exe` IPC) | **PASS** |
+| **Tray-Idle Resident RAM** | `< 20 MB` WS | WorkingSet **`15.3 MB`** (`< 20 MB`); Private **`4.6 MB`** | **PASS** |
 | **Window Class Icons** | Non-null big & small icons | `GCLP_HICON` & `GCLP_HICONSM` both non-null (`SM_CXICON`/`SM_CXSMICON` layers) | **PASS** |
 | **Single-Instance Activation** | 2nd launch exits `0` & reveals window | Second launch exits `0` and reveals the hidden `MainWindow` (1 process total) | **PASS** |
 | **`WM_CLOSE` & Portable `config.json`** | Hides to tray, writes local `config.json`, `%APPDATA%` untouched | Hides to tray, writes local `config.json` beside exe, `%APPDATA%\Multi-Audio` untouched | **PASS** |
-| **`WM_ENDSESSION` Clean Exit** | Clean exit, no lingering processes | Exits cleanly (`0`) with `0` lingering processes | **PASS** |
+| **`WM_ENDSESSION` Clean Exit** | Clean exit, no lingering processes | Exits cleanly (`0`) with `0` lingering/dangling processes | **PASS** |
 
-### Visual UI Inspection (`PrintWindow` Capture `796x649`)
+### Visual UI Inspection (`PrintWindow` Captures: `796x649` Default & `640x460` Minimum)
 
-Visual inspection of the live rendered `PrintWindow` capture (`796x649`) confirmed:
+Visual inspection of live rendered `PrintWindow` captures at both **default (`796x649` outer / `780x610` client)** and **minimum (`640x460` outer / `624x421` client)** sizes confirmed:
 - `DWMWA_USE_IMMERSIVE_DARK_MODE` dark titlebar with crisp application icon.
 - 3-stop Molten Orange top accent bar (`#FF4D00` -> `#FF7A1A` -> `#FFB020`).
 - Warm Obsidian squircle + Molten Orange curved Bezier multi-output acoustic fan-out brand emblem and outer wave arc.
 - Warm Obsidian card surfaces (`#0E0D0C` / `#151311` / `#1C1916`) with `Consolas` tabular live telemetry (`dB`, `ms`, `%`, `ppm`, `kHz`).
-- Left-aligned `"OUTPUT DEVICES (0 active)"` section header and profile dropdown label, with zero text clipping or control overlap.
+- Clear gutter separation between capture status text and `Master Peak: -inf dB`, and between `"OUTPUT DEVICES (0 active)"` and `status_notice`, with zero text clipping or control overlap even at `640x460` minimum window width.
 
 ---
 

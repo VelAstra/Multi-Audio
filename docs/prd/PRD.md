@@ -47,7 +47,7 @@ If one Bluetooth device powers off mid-playback, the remaining three outputs con
 
 | Metric | Target Budget | Measurement & Notes |
 |---|---|---|
-| **Portable `.exe` Size (`Multi-Audio.exe`)** | **< 5 MB** (target `~1.5–3.5 MB`) | Release build (`x86_64-pc-windows-msvc`, LTO + symbol stripping); zero external runtime DLLs beyond standard Windows 10/11 OS components. |
+| **Portable `.exe` Size (`Multi-Audio.exe`)** | **< 5 MB** (`~0.61 MB` measured) | Release build (`x86_64-pc-windows-msvc`, `+crt-static`, LTO + symbol stripping); zero external VC++ or OS-extra runtime DLLs beyond standard Windows 10/11 components. |
 | **Installer Artifact** | **< 6 MB** (`Multi-Audio-vX.Y.Z-win64-setup.exe`) | Inno Setup 6 installer (or optional WiX `.msi`) installing `Multi-Audio.exe`, Start Menu shortcuts, optional Startup entry, and clean uninstaller. |
 | **Idle Resident RAM** | **< 20 MB** (target `~6–15 MB`) | Measured with tray active and routing 2–4 sinks. |
 | **Steady-State CPU Usage** | **< 2%** (1–4 active sinks on modern x64 CPU) | MMCSS `"Pro Audio"` audio threads; zero-allocation lock-free DSP; throttled UI meter repaint (~30–60 Hz only when window is visible). |

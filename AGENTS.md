@@ -5,8 +5,8 @@
 **Multi-Audio** is a native Windows desktop utility (`.exe`) targeting `https://github.com/VelAstra/Multi-Audio` that routes system audio simultaneously to multiple active output endpoints (for example, built-in laptop speakers, HDMI/DisplayPort/USB audio interfaces, and **2+ concurrent Bluetooth audio devices**) with independent per-sink volume, mute, and latency offset compensation.
 
 ### Current Lifecycle Phase
-- This repository is in **Phase 0 (Foundation Bootstrap)**. Do **not** implement application source code (`.rs` engine/UI modules) or modify `LICENSE` unless explicitly instructed for Phase 1+ development.
-- `src/` and `tests/` currently hold architecture placeholders (`README.md` + `.gitkeep`) aligned with the planned module layout.
+- Multi-Audio **`v0.1.0`** is implemented in Rust (`Cargo.toml`, `build.rs`, `src/`, `tests/`), with native WASAPI multi-sink audio routing, Win32/Direct2D UI, tray management, speaker-less audio simulation QA, and Inno Setup 6 / portable packaging.
+- Preserve `LICENSE` (GNU GPL-3.0) verbatim and uphold all real-time audio, WASAPI, and verification invariants on every change.
 
 ---
 
@@ -19,8 +19,8 @@ Multi-Audio uses the lightest native Windows stack with zero managed runtimes, z
 - **Audio Engine**: Windows Core Audio (`IMMDeviceEnumerator`, `IMMNotificationClient`, `IAudioClient`, `IAudioCaptureClient`, `IAudioRenderClient`) + MMCSS (`AvSetMmThreadCharacteristicsW` with `"Pro Audio"`)
 - **UI & System Tray**: Native Win32 (`Shell_NotifyIconW`, `RegisterWindowMessageW("TaskbarCreated")`) + Direct2D (`ID2D1Factory`) + Per-Monitor V2 DPI manifest
 - **Target Footprint**:
-  - Portable release `.exe`: **~1.5–3.5 MB** (LTO + symbol stripping, `< 5 MB` hard ceiling)
-  - Idle resident memory: **~6–15 MB** (`< 20 MB` ceiling)
+  - Portable release `.exe`: **`~0.61 MB`** measured (`LTO` + `+crt-static` + symbol stripping, `< 5 MB` hard ceiling)
+  - Tray-idle resident memory: **`~5–15 MB`** (`< 20 MB` ceiling)
   - Cold startup: **< 50 ms**, steady-state CPU: **< 2%**
 
 ---
@@ -28,7 +28,7 @@ Multi-Audio uses the lightest native Windows stack with zero managed runtimes, z
 ## 3. Licensing Non-Negotiable (`GPL-3.0`)
 
 - The repository license is **GNU General Public License v3.0 (`LICENSE`)**. Preserve `LICENSE` verbatim.
-- Every crate or third-party dependency introduced in future phases **must** be GPL-3.0-compatible (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0`). Never add proprietary, `GPL-2.0-only`, or incompatible crates.
+- Every crate or third-party dependency introduced **must** be GPL-3.0-compatible (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0`). Never add proprietary, `GPL-2.0-only`, or incompatible crates.
 
 ---
 
@@ -50,7 +50,7 @@ All agents and contributors **must** obey the modular rule files under `.agents/
 
 3. **[`.agents/rules/03-git-and-verification-gates.md`](.agents/rules/03-git-and-verification-gates.md)**
    - Conventional Commits (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `perf`, `build`), clean PR/branch hygiene, **never force-push `main`**, and never push without explicit user authorization.
-   - Mandatory verification gates before merge: Phase-0 checks (`scripts/check-env.ps1`, `scripts/test.ps1`, `scripts/build.ps1`, `scripts/package.ps1`), and once `Cargo.toml` exists: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release --target x86_64-pc-windows-msvc`.
+   - Mandatory verification gates before merge: repository sanity/script checks (`scripts/check-env.ps1`, `scripts/test.ps1`, `scripts/build.ps1`, `scripts/package.ps1`), `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release --target x86_64-pc-windows-msvc`.
 
 ---
 
@@ -71,5 +71,5 @@ Load the relevant skill before working in its domain:
 ## 6. Key Repository References
 
 - Product & Architecture: `docs/prd/PRD.md`, `docs/architecture/ARCHITECTURE.md`, `docs/architecture/TOOLCHAIN_AUDIT.md`
-- Decisions: `docs/adr/ADR-0001-tech-stack.md`, `docs/adr/ADR-0002-license-gplv3.md`, `docs/adr/ADR-0003-realtime-audio-pipeline.md`
-- Verification & Release: `docs/qa/TEST_STRATEGY.md`, `docs/release/RELEASE_PROCESS.md`, `scripts/README.md`
+- Decisions: `docs/adr/ADR-0001-tech-stack.md`, `docs/adr/ADR-0002-license-gplv3.md`, `docs/adr/ADR-0003-realtime-audio-pipeline.md`, `docs/adr/ADR-0004-ui-tray-persistence-and-packaging.md`
+- Verification & Release: `docs/qa/TEST_STRATEGY.md`, `docs/qa/TEST_REPORT.md`, `docs/qa/REAL_DEVICE_CHECKLIST.md`, `docs/release/RELEASE_PROCESS.md`, `scripts/README.md`

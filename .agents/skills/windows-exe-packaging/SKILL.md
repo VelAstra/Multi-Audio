@@ -19,12 +19,12 @@ Before modifying build scripts (`scripts/build.ps1`, `scripts/package.ps1`), man
 
 ## 1. Release Binary Size & Subsystem Configuration
 
-Target: Portable `.exe` **~1.5–3.5 MB** (`< 5 MB` hard ceiling), zero external runtime dependencies, zero console window flash.
+Target: Portable `.exe` **`~0.61 MB` measured** (`< 5 MB` hard ceiling), zero external VC++ or dynamic CRT runtime dependencies, zero console window flash.
 
-### Required `Cargo.toml` Release Profile (Phase 1+)
+### `Cargo.toml` Release Profile & `.cargo/config.toml`
 ```toml
 [profile.release]
-opt-level = "s"          # Or 3; benchmark binary size vs DSP throughput
+opt-level = "s"          # Optimizes binary size cleanly
 lto = "fat"              # Maximum dead-code/COM vtable stripping
 codegen-units = 1
 panic = "abort"          # Eliminates unwinding tables; pairs with zero-panic audio callbacks
@@ -32,7 +32,7 @@ strip = "symbols"
 ```
 - **Windows GUI Subsystem**: Mark `src/main.rs` with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so launching `Multi-Audio.exe` from Explorer or Startup never flashes a console host window.
 - **Target Triple**: Always build explicitly for `--target x86_64-pc-windows-msvc`.
-- **CRT Linking**: Dynamic UCRT (`ucrtbase.dll`, built into Windows 10/11) keeps the `.exe` smallest with zero redistributable dependency; avoid pulling heavy C++ runtimes or OpenSSL.
+- **Static CRT Linking (`.cargo/config.toml`)**: Configured with `rustflags = ["-C", "target-feature=+crt-static"]` so `Multi-Audio.exe` embeds the CRT statically with zero dynamic VC++ runtime or `ucrtbase.dll` / `api-ms-win-crt-*` DLL dependencies, while staying `~0.61 MB` (`< 5 MB` ceiling). Avoid pulling heavy C++ runtimes or OpenSSL.
 
 ## 2. Windows Resources: Icon, Version Info & Application Manifest
 
@@ -66,8 +66,8 @@ Windows SDK `10.0.26100.0` `signtool.exe` is available locally. Never commit `.p
 ## 5. Clean Startup & System Tray Verification Checklist
 
 Before declaring any packaged `.exe` release-ready on Windows:
-- [ ] **Phase-0 Safety**: `scripts/build.ps1` and `scripts/package.ps1` quote all paths (supporting `"c:\Users\Rayhan\Documents\AI\Multi Audio"`) and exit `0` cleanly before `Cargo.toml` exists.
-- [ ] **Binary Footprint**: Release `.exe` size is `< 5 MB`; `dumpbin /dependents` (or PE import check) confirms only standard Windows system DLLs (`KERNEL32`, `USER32`, `OLE32`, `MMDEVAPI`, `AVRT`, `D2D1`, `SHELL32`, `api-ms-win-crt-*`).
+- [ ] **Script Path Safety**: `scripts/build.ps1` and `scripts/package.ps1` quote all paths (supporting `"c:\Users\Rayhan\Documents\AI\Multi Audio"`).
+- [ ] **Binary Footprint**: Release `.exe` size is `< 5 MB` (`~0.61 MB` measured); `dumpbin /dependents` (or PE import check) confirms zero dynamic CRT/VC++ DLLs (`+crt-static`) and only standard Windows system DLLs (`KERNEL32`, `USER32`, `SHELL32`, and `/DELAYLOAD` DLLs `d2d1.dll`, `dwrite.dll`, `dwmapi.dll`, `uiautomationcore.dll`, `mmdevapi.dll`, `propsys.dll`, `avrt.dll`, `ole32.dll`, `OLEAUT32.dll`, `advapi32.dll`, `gdi32.dll`).
 - [ ] **Zero Console Flash**: Launching from Explorer or `Start-Process` opens no console window.
 - [ ] **Single-Instance Guard**: Launching a second copy detects the existing named mutex (`Local\VelAstra.MultiAudio.Singleton`), focuses/opens the existing window, and exits cleanly.
 - [ ] **Tray Icon & Explorer Recovery**: `Shell_NotifyIconW(NIM_ADD, ...)` registers the tray icon; handling `RegisterWindowMessageW("TaskbarCreated")` re-adds the tray icon automatically if `explorer.exe` restarts.

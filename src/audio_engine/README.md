@@ -1,11 +1,10 @@
-# `src/audio_engine/` — Windows WASAPI Engine (Placeholder)
+# `src/audio_engine/` — Windows WASAPI Engine (`v0.1.0`)
 
-> **Phase 0 Placeholder** — No `.rs` source files exist yet.
-
-## Planned Responsibilities
-- **COM MTA Lifecycle**: Isolated `COINIT_MULTITHREADED` initialization for engine control, capture, and render threads.
-- **Endpoint Discovery & Hot-Plug**: `IMMDeviceEnumerator` + `IMMNotificationClient` detecting active speakers, USB/HDMI, and Bluetooth A2DP vs HFP profiles.
-- **Loopback Capture**:
-  - Windows 10 (Build 20348+) / Windows 11 `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` on own PID.
-  - Legacy default-endpoint loopback fallback with mandatory **Self-Routing Feedback Guard**.
-- **Multi-Sink Rendering**: Universal `IAudioClient` shared-mode event-driven (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) render loops under MMCSS `"Pro Audio"`, isolated per-sink `AUDCLNT_E_DEVICE_INVALIDATED` recovery, and `AUDCLNT_BUFFERFLAGS_SILENT` handling.
+## Implemented Modules
+- **`mod.rs`**: `AudioEngine` lifecycle, `EngineEvent` / `UiSnapshot` state synchronization, and UI-to-engine control interface.
+- **`com.rs`**: Isolated `ComMtaGuard` (`COINIT_MULTITHREADED`), `MmcssGuard("Pro Audio")`, MXCSR `FTZ + DAZ` subnormal flushing, and `ActivateAudioInterfaceAsync` Process Loopback helpers.
+- **`discovery.rs`**: `IMMDeviceEnumerator` endpoint inspection and transport classification (Bluetooth A2DP stereo vs HFP mono/telephony vs wired/USB/HDMI).
+- **`capture.rs`**: Windows 10 `20348+` / Windows 11 `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` capture with automatic default-endpoint loopback fallback and `AUDCLNT_BUFFERFLAGS_SILENT` handling.
+- **`render.rs`**: Universal `IAudioClient` shared-mode event-driven (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) per-sink render loops, `SinkDspProcessor` execution, and `AUDCLNT_E_DEVICE_INVALIDATED` isolation.
+- **`control.rs`**: MTA control thread handling off-thread SPSC ring allocation/reclamation (`CaptureControlCmd` / `RetiredSlot`), dynamic `>= 2` BT jitter fill scaling (`80 ms -> 140 ms`), and exponential reconnect backoff.
+- **`hotplug.rs`**: `IMMNotificationClient` callbacks routing device add/remove/state/default changes without interrupting healthy sinks.

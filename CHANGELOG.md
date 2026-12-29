@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **UI Layout Regression Tests (`tests/unit/ui_regression_tests.rs`)**: Added `renderer_status_strip_rects_preserve_gutter_and_bounds_across_widths` and `renderer_devices_header_rects_preserve_gutter_and_bounds_across_widths`, bringing automated verification to `53/53` passing tests.
+
+### Changed
+
+- **Documentation, Rules, Skills & QA Report Synchronization**: Removed stale Phase-0 placeholder claims across `AGENTS.md`, `CONTRIBUTING.md`, `docs/README.md`, `docs/prd/PRD.md`, `docs/qa/TEST_STRATEGY.md`, `docs/release/RELEASE_PROCESS.md`, `src/**/README.md`, `tests/**/README.md`, `scripts/README.md`, `.agents/rules/03-git-and-verification-gates.md`, `.agents/skills/windows-exe-packaging/SKILL.md`, and `.agents/skills/github-release-flow/SKILL.md`; aligned static CRT (`+crt-static`), `~0.61 MB` binary footprint, canonical `Multi-Audio-vX.Y.Z-*` artifact names, `-ExecutionPolicy Bypass` script invocation, and updated `docs/qa/TEST_REPORT.md` with post-remediation `53/53` test and `PrintWindow` (`796x649` / `640x460`) verification results.
+
+### Fixed
+
+- **UI Status & Section Header Gutters (`src/ui/renderer.rs`)**: Fixed right/left bounds for the capture status strip vs `Master Peak` and `"OUTPUT DEVICES (...)"` header vs `status_notice` so labels maintain clean separation down to `640 DIP` minimum window width.
+- **High-DPI Initialization (`src/ui/window.rs`)**: Initialized `WindowApp.dpi` immediately from `GetDpiForWindow(hwnd).max(96)` after `CreateWindowExW` before `show_window()`.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
