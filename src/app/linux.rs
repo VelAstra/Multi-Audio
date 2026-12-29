@@ -39,7 +39,8 @@ OPTIONS:
   --help                     Show this help message
 
 Running without options starts an interactive terminal session that keeps the
-combined sink ({COMBINED_SINK_NAME}) active until you type 'quit' or press Ctrl+C."
+combined sink ({COMBINED_SINK_NAME}) active until you type 'quit' or press Ctrl+C.",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
