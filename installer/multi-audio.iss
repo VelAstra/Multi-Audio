@@ -76,3 +76,22 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ConfigDir: String;
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  begin
+    ConfigDir := ExpandConstant('{userappdata}\Multi-Audio');
+    if DirExists(ConfigDir) then
+    begin
+      if MsgBox('Do you also want to delete saved settings and device profiles?' + #13#10 + ConfigDir,
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        DelTree(ConfigDir, True, True, True);
+      end;
+    end;
+  end;
+end;
