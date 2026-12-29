@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Multi-Audio
+GenericName=Multi-Device Audio Router
+Comment=Route system audio simultaneously to multiple output devices via PipeWire/PulseAudio
+Exec=multi-audio
+Icon=multi-audio
+Terminal=true
+Categories=AudioVideo;Audio;Mixer;
+Keywords=audio;sound;bluetooth;multi;output;pipewire;pulseaudio;
+StartupNotify=false

@@ -163,3 +163,39 @@ jobs:
             throw "Missing dist\SHA256SUMS.txt"
           }
           Write-Host "Verified dist\Multi-Audio.exe size: $($exe.Length) bytes (< 5 MB)"
+
+  rust-linux-build-and-test:
+    name: Rust Format, Clippy, Test & Package Gate (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run fmt, clippy, and cross-platform tests
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build release binary & verify footprint
+        run: |
+          set -euo pipefail
+          cargo build --release --target x86_64-unknown-linux-gnu
+          ls -lh target/x86_64-unknown-linux-gnu/release/Multi-Audio
+          size=$(stat -c%s target/x86_64-unknown-linux-gnu/release/Multi-Audio)
+          max=$((5 * 1024 * 1024))
+          if [ "$size" -ge "$max" ]; then
+            echo "Linux binary exceeds 5 MB ceiling ($size bytes)"
+            exit 1
+          fi
+          echo "Verified Linux binary size: $size bytes (< 5 MB)"

@@ -1,12 +1,17 @@
+#[cfg(windows)]
 pub mod accessibility;
+#[cfg(windows)]
 pub mod controls;
+#[cfg(windows)]
 pub mod renderer;
+#[cfg(windows)]
 pub mod theme;
+#[cfg(windows)]
 pub mod tray;
+#[cfg(windows)]
 pub mod window;
 
 use std::fmt;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 #[derive(Debug)]
 pub enum UiError {
@@ -30,12 +35,15 @@ impl fmt::Display for UiError {
 
 impl std::error::Error for UiError {}
 
+#[cfg(windows)]
 pub(crate) struct StaComGuard {
     initialized: bool,
 }
 
+#[cfg(windows)]
 impl StaComGuard {
     pub(crate) fn acquire() -> Result<Self, UiError> {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_err() {
             return Err(UiError::ComInit(format!("HRESULT 0x{:08X}", hr.0)));
@@ -44,8 +52,10 @@ impl StaComGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for StaComGuard {
     fn drop(&mut self) {
+        use windows::Win32::System::Com::CoUninitialize;
         if self.initialized {
             unsafe {
                 CoUninitialize();
@@ -55,6 +65,15 @@ impl Drop for StaComGuard {
     }
 }
 
+#[cfg(windows)]
 pub fn run_ui_app(cli_minimized: bool) -> Result<(), UiError> {
     window::run_main_window(cli_minimized)
+}
+
+#[cfg(not(windows))]
+pub fn run_ui_app(_cli_minimized: bool) -> Result<(), UiError> {
+    Err(UiError::Win32(
+        "Win32/Direct2D GUI is Windows-only; use the Linux CLI/interactive router on Linux."
+            .to_string(),
+    ))
 }

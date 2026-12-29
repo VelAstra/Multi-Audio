@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Linux Support (PipeWire / PulseAudio via `pactl`)**: Added native cross-platform Linux support (`x86_64-unknown-linux-gnu`) with zero regressions to the Windows WASAPI/Direct2D build:
+  - Gated `windows`, `windows-core`, `windows-implement`, and `winresource` under `[target.'cfg(windows)'.*]` in `Cargo.toml` and gated Windows-only modules in `src/app/`, `src/audio_engine/`, `src/ui/`, and `tests/unit.rs`.
+  - Added `src/audio_engine/linux.rs` (`module-combine-sink` multi-device router with `adjust_time=2` clock-drift compensation, Bluetooth A2DP/HFP classification, self-routing exclusion, per-sink volume/mute/latency offset, and clean teardown restoring the default sink).
+  - Added `src/app/linux.rs` CLI & interactive terminal control console (`--list`, `--route-all`, `--route <s1,s2,...>`, `--volume`, `--mute`, `--delay`) plus `packaging/linux/multi-audio.desktop`.
+  - Added `rust-linux-build-and-test` (`ubuntu-latest`) to `.github/workflows/ci.yml` and multi-OS `build-windows` + `build-linux` + `publish-release` jobs to `.github/workflows/release.yml` (publishing both Windows `.exe`/installer and Linux `.tar.gz` with combined `SHA256SUMS.txt`).
 - **Arbitrary Connected Output Device (`N`-Sink) Support**: Removed the fixed `MAX_SINKS = 16` ceiling, `[AtomicSinkTelemetry; MAX_SINKS]` array, and `"4-device"` assumptions so Multi-Audio can route simultaneously to arbitrarily many connected output devices:
   - Replaced fixed-slot fan-out arrays in `src/core/pipeline.rs` with an intrusive off-thread-allocated `Box<SinkSlotInner>` linked list (`CaptureFanOut` / `SinkSlotProducer`) with unbounded zero-alloc capture-thread `pending_retire_head` staging and off-thread `drain_for_shutdown()` reclamation.
   - Replaced slot-indexed telemetry in `src/core/types.rs` with per-sink `SinkTelemetryHandle(Arc<AtomicSinkTelemetry>)` (eliminating slot-reuse ABA while keeping final `Arc` drops off audio threads) and a monotonic `u64` `slot_id`.

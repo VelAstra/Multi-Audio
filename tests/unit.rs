@@ -8,5 +8,6 @@ mod dsp_tests;
 mod ring_buffer;
 #[path = "unit/telemetry_tests.rs"]
 mod telemetry_tests;
+#[cfg(windows)]
 #[path = "unit/ui_regression_tests.rs"]
 mod ui_regression_tests;

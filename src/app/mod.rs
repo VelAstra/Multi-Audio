@@ -1,12 +1,25 @@
+#[cfg(not(windows))]
+pub mod linux;
+#[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
 pub mod startup;
 
-use crate::ui::{self, UiError};
-use single_instance::{SingleInstanceGuard, SingleInstanceOutcome};
-use windows::core::HSTRING;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-
+#[cfg(windows)]
 pub fn run() -> i32 {
+    use crate::ui::{self, UiError};
+    use single_instance::{SingleInstanceGuard, SingleInstanceOutcome};
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    fn show_fatal_error(title: &str, body: &str) {
+        let title_w: HSTRING = title.into();
+        let body_w: HSTRING = body.into();
+        unsafe {
+            let _ = MessageBoxW(None, &body_w, &title_w, MB_OK | MB_ICONERROR);
+        }
+    }
+
     let cli_minimized = std::env::args().any(|arg| arg.eq_ignore_ascii_case("--minimized"));
 
     let _instance_guard = match SingleInstanceGuard::acquire() {
@@ -42,10 +55,7 @@ pub fn run() -> i32 {
     0
 }
 
-fn show_fatal_error(title: &str, body: &str) {
-    let title_w: HSTRING = title.into();
-    let body_w: HSTRING = body.into();
-    unsafe {
-        let _ = MessageBoxW(None, &body_w, &title_w, MB_OK | MB_ICONERROR);
-    }
+#[cfg(not(windows))]
+pub fn run() -> i32 {
+    linux::run()
 }
