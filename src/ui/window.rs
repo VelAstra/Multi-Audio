@@ -130,6 +130,7 @@ pub fn run_main_window(cli_minimized: bool) -> Result<(), UiError> {
         )
         .map_err(|e| UiError::Win32(format!("CreateWindowExW failed: {e}")))?;
 
+        let initial_dpi = GetDpiForWindow(hwnd).max(96);
         let tray = TrayManager::new_with_icon(hwnd, app_icon_small);
         let show_window_msg = RegisterWindowMessageW(w!("VelAstra.MultiAudio.ShowWindow"));
         let state = Rc::new(RefCell::new(UiState::new(AppConfig::default())));
@@ -149,7 +150,7 @@ pub fn run_main_window(cli_minimized: bool) -> Result<(), UiError> {
             renderer: RefCell::new(None),
             tray: RefCell::new(tray),
             show_window_msg,
-            dpi: Cell::new(96),
+            dpi: Cell::new(initial_dpi),
             visible: Cell::new(false),
             timer_active: Cell::new(false),
             bootstrap_timer_active: Cell::new(false),

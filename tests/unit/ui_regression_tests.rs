@@ -5,6 +5,7 @@ use multi_audio::core::types::{
 };
 use multi_audio::ui::accessibility::{create_root_provider, UiaShared};
 use multi_audio::ui::controls::{DeviceCardVisualState, UiState};
+use multi_audio::ui::renderer::{devices_header_rects, status_strip_rects};
 use multi_audio::ui::theme::{ThemeKind, ThemePalette};
 use multi_audio::ui::tray::TrayMenuModel;
 use std::cell::RefCell;
@@ -486,4 +487,50 @@ fn theme_palette_high_contrast_disables_custom_gradient_and_uses_system_highligh
     assert_d2d_eq(p.accent_grad_start, p.accent, "high_contrast grad_start");
     assert_d2d_eq(p.accent_grad_mid, p.accent, "high_contrast grad_mid");
     assert_d2d_eq(p.accent_grad_end, p.accent, "high_contrast grad_end");
+}
+
+#[test]
+fn renderer_status_strip_rects_preserve_gutter_and_bounds_across_widths() {
+    for &w in &[640.0_f32, 780.0, 1024.0] {
+        let (status_rect, master_peak_rect) = status_strip_rects(w, false);
+        assert!(
+            status_rect.left >= 16.0
+                && status_rect.right <= master_peak_rect.left - 8.0
+                && master_peak_rect.right <= w - 16.0,
+            "normal status strip out of bounds or overlapping at width {w}: status={status_rect:?}, peak={master_peak_rect:?}"
+        );
+        assert!(
+            status_rect.width() > 0.0 && master_peak_rect.width() > 0.0,
+            "normal status strip must have positive widths at width {w}: status={status_rect:?}, peak={master_peak_rect:?}"
+        );
+
+        let (err_status_rect, retry_btn_rect) = status_strip_rects(w, true);
+        assert!(
+            err_status_rect.left >= 16.0
+                && err_status_rect.right <= retry_btn_rect.left - 8.0
+                && retry_btn_rect.right <= w - 16.0,
+            "error status strip out of bounds or overlapping at width {w}: status={err_status_rect:?}, retry={retry_btn_rect:?}"
+        );
+        assert!(
+            err_status_rect.width() > 0.0 && retry_btn_rect.width() > 0.0,
+            "error status strip must have positive widths at width {w}: status={err_status_rect:?}, retry={retry_btn_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn renderer_devices_header_rects_preserve_gutter_and_bounds_across_widths() {
+    for &w in &[640.0_f32, 780.0, 1024.0] {
+        let (devices_header_rect, status_notice_rect) = devices_header_rects(w);
+        assert!(
+            devices_header_rect.left >= 16.0
+                && devices_header_rect.right <= status_notice_rect.left - 8.0
+                && status_notice_rect.right <= w - 16.0,
+            "devices header out of bounds or overlapping at width {w}: header={devices_header_rect:?}, notice={status_notice_rect:?}"
+        );
+        assert!(
+            devices_header_rect.width() > 0.0 && status_notice_rect.width() > 0.0,
+            "devices header must have positive widths at width {w}: header={devices_header_rect:?}, notice={status_notice_rect:?}"
+        );
+    }
 }

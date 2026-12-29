@@ -314,12 +314,12 @@ impl D2dRenderer {
             },
             dot_brush,
         );
-        let status_right = if is_capture_err { w - 146.0 } else { w - 140.0 };
+        let (status_rect, master_peak_rect) = status_strip_rects(w, is_capture_err);
         draw_text(
             rt,
             &status_str,
             &self.formats.small,
-            d2d_rect(34.0, 55.0, status_right, 84.0),
+            to_d2d_rect(status_rect),
             if is_capture_err {
                 &brush_danger
             } else {
@@ -349,7 +349,7 @@ impl D2dRenderer {
                 rt,
                 &format!("Master Peak: {master_db}"),
                 &self.formats.mono_right,
-                d2d_rect(w - 160.0, 56.0, w - 16.0, 82.0),
+                to_d2d_rect(master_peak_rect),
                 &brush_text_dim,
             );
         }
@@ -449,11 +449,12 @@ impl D2dRenderer {
         } else {
             String::new()
         };
+        let (devices_header_rect, status_notice_rect) = devices_header_rects(w);
         draw_text(
             rt,
             &format!("OUTPUT DEVICES ({active_cnt} active{bt_note})"),
             &self.formats.small_bold_left,
-            d2d_rect(16.0, 130.0, w - 220.0, 150.0),
+            to_d2d_rect(devices_header_rect),
             &brush_text_dim,
         );
         if let Some(notice) = &state.status_notice {
@@ -461,7 +462,7 @@ impl D2dRenderer {
                 rt,
                 notice,
                 &self.formats.right_small,
-                d2d_rect(w - 260.0, 130.0, w - 16.0, 150.0),
+                to_d2d_rect(status_notice_rect),
                 &brush_accent,
             );
         }
@@ -1359,6 +1360,32 @@ fn format_db(db_x10: i16) -> String {
     } else {
         format!("{:.1} dB", (db_x10 as f32) * 0.1)
     }
+}
+
+/// Computes `(status_text_rect, right_slot_rect)` in DIPs for the capture status strip
+/// (`52..88` DIP), preserving an 8 DIP gutter before Master Peak (or 12 DIP before the Retry
+/// Capture button when `is_capture_err` is true).
+pub const fn status_strip_rects(width: f32, is_capture_err: bool) -> (DipRect, DipRect) {
+    if is_capture_err {
+        (
+            DipRect::new(34.0, 55.0, width - 146.0, 84.0),
+            DipRect::new(width - 134.0, 56.0, width - 16.0, 82.0),
+        )
+    } else {
+        (
+            DipRect::new(34.0, 55.0, width - 168.0, 84.0),
+            DipRect::new(width - 160.0, 56.0, width - 16.0, 82.0),
+        )
+    }
+}
+
+/// Computes `(devices_header_rect, status_notice_rect)` in DIPs for the output devices section
+/// header (`126..154` DIP), preserving an 8 DIP gutter between them.
+pub const fn devices_header_rects(width: f32) -> (DipRect, DipRect) {
+    (
+        DipRect::new(16.0, 130.0, width - 220.0, 150.0),
+        DipRect::new(width - 212.0, 130.0, width - 16.0, 150.0),
+    )
 }
 
 #[inline]
