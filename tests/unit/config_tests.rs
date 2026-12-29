@@ -200,3 +200,67 @@ fn load_and_save_config_deduplicate_mixed_case_sinks_last_wins_and_clamp() {
     let loaded_raw = load_config(&raw_path);
     assert_eq!(loaded_raw.profiles[0].sinks, *sinks);
 }
+
+#[test]
+fn save_and_load_config_24_sinks_round_trip_and_deduplication() {
+    use multi_audio::core::types::{MAX_DELAY_MS, MAX_VOLUME_PERCENT};
+
+    let dir = TempDirGuard::new("24_sinks_cfg");
+    let cfg_path = dir.path.join("config.json");
+
+    let mut sinks = Vec::with_capacity(28);
+    // Add 4 stale mixed-case duplicates that should be superseded by later entries.
+    for dup_idx in 0..4_usize {
+        sinks.push(SinkConfig {
+            endpoint_id: format!("{{0.0.0.0}}.{{SINK-{dup_idx:02}-ABC}}"),
+            display_name: format!("Stale Sink {dup_idx:02}"),
+            enabled: false,
+            volume_percent: 10,
+            muted: true,
+            delay_ms: 5,
+        });
+    }
+    // Add all 24 unique sinks (including out-of-range values to verify clamping).
+    for idx in 0..24_usize {
+        sinks.push(SinkConfig {
+            endpoint_id: format!("  {{0.0.0.0}}.{{sink-{idx:02}-abc}} "),
+            display_name: format!("Output Device {idx:02}"),
+            enabled: idx % 3 != 0,
+            volume_percent: (idx as u16) * 15,
+            muted: idx % 4 == 0,
+            delay_ms: (idx as u16) * 30,
+        });
+    }
+
+    let cfg = AppConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        master_muted: false,
+        active_profile_id: "multi24".to_string(),
+        app_settings: AppSettings::default(),
+        profiles: vec![RoutingProfile {
+            id: "multi24".to_string(),
+            name: "24-Output Studio".to_string(),
+            sinks,
+        }],
+    };
+
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let loaded = load_config(&cfg_path);
+    let loaded_sinks = &loaded.profiles[0].sinks;
+    assert_eq!(loaded_sinks.len(), 24);
+
+    for (idx, sink) in loaded_sinks.iter().enumerate() {
+        assert_eq!(
+            sink.endpoint_id,
+            format!("{{0.0.0.0}}.{{sink-{idx:02}-abc}}")
+        );
+        assert_eq!(sink.display_name, format!("Output Device {idx:02}"));
+        assert_eq!(sink.enabled, idx % 3 != 0);
+        assert_eq!(sink.muted, idx % 4 == 0);
+        assert_eq!(
+            sink.volume_percent,
+            ((idx as u16) * 15).min(MAX_VOLUME_PERCENT)
+        );
+        assert_eq!(sink.delay_ms, ((idx as u16) * 30).min(MAX_DELAY_MS));
+    }
+}

@@ -63,10 +63,11 @@ Follow this decision table when initializing system audio capture:
 
 Never hold `Mutex<Vec<Sink>>` in the capture loop. Use a **two-channel lock-free architecture**:
 1. **Control Command Queue (Control → Capture)**:
-   - When adding a sink, the control thread allocates the sink's SPSC ring buffer (`rtrb` or `ringbuf`), delay line, resampler scratch buffer, and `Arc<SinkSharedAtomics>` **before** sending `AddSink { id, producer, atomics }`.
-   - The capture thread pops commands at the top of each capture quantum and places the producer into a fixed-capacity or pre-reserved slot table (pre-allocated to e.g. `MAX_SINKS = 16` so even `AddSink` never allocates on the capture thread).
+   - When adding a sink, the control thread allocates the sink's SPSC ring buffer (`rtrb`), delay line, resampler scratch buffer, `SinkTelemetryHandle(Arc<AtomicSinkTelemetry>)`, and intrusive `Box<SinkSlotInner>` (`SinkSlotProducer`) **before** enqueueing `CaptureControlCmd::AddSink(producer)` through a FIFO `pending_fanout_cmds` staging queue into a `256`-slot `rtrb` command ring.
+   - The capture thread pops commands at the top of each capture quantum and links the pre-allocated `Box<SinkSlotInner>` into an unbounded intrusive lock-free list (`CaptureFanOut::active_head`) with zero heap allocations, zero deallocations, and zero panics—supporting arbitrarily many (`N`) simultaneous sinks.
 2. **Retirement Handshake (Capture → Control)**:
-   - On `RemoveSink { id }`, the capture thread removes the producer from its fixed slot array and pushes it back on a lock-free `RetiredProducer` SPSC queue to the control thread for safe deallocation.
+   - On `RetireSink { slot_id }`, the capture thread unlinks the node from `active_head` and pushes it onto the lock-free `retired_tx` `rtrb` queue (falling back to an O(1) intrusive `pending_retire_head` list if `retired_tx` is temporarily full, flushed on subsequent quanta).
+   - The MTA control thread drains `retired_rx` (and calls `drain_for_shutdown()` after the capture thread exits) and holds `SinkTelemetryHandle` clones across render-thread `join()` so all `Box` and final `Arc` drops happen strictly off audio threads.
 3. **Per-Sink Render Thread**:
    - Uses `IAudioClient::Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, buffer_duration, 0, mix_format, None)`.
    - Never require `IAudioClient3::InitializeSharedAudioStream` as the primary path (it rejects `AUTOCONVERTPCM` and fails on many BT/HDMI drivers).

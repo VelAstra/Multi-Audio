@@ -17,10 +17,11 @@ Multi-Audio must capture live system audio and stream it simultaneously to heter
 1. **MMCSS Thread Priority & COM Isolation**:
    - Capture and per-sink render threads initialize COM as **MTA** (`COINIT_MULTITHREADED`) and register with Windows Multimedia Class Scheduler Service (`AvSetMmThreadCharacteristicsW("Pro Audio")`).
    - UI runs on an isolated **STA** (`COINIT_APARTMENTTHREADED`) thread.
-2. **One Pre-Allocated SPSC Ring Buffer per Active Sink + Lock-Free Control Queue**:
-   - Capture never acquires a `Mutex` or iterates a locked `Vec<Sink>`.
-   - Control/hot-plug thread allocates new `SpscRingBuffer` instances and initializes `IAudioClient` off-thread, then enqueues `AddSink` / `RetireSink` messages onto a lock-free command queue.
-   - Retired sinks are reclaimed and freed exclusively on the control thread.
+2. **One Pre-Allocated SPSC Ring Buffer per Active Sink + Intrusive Lock-Free Control Queue (Arbitrary `N` Sinks)**:
+   - Capture never acquires a `Mutex`, iterates a locked `Vec<Sink>`, or imposes an artificial fixed sink slot cap (`MAX_SINKS`).
+   - Control/hot-plug thread allocates each sink's `SpscRingBuffer`, `SinkTelemetryHandle`, and intrusive `Box<SinkSlotInner>` (`SinkSlotProducer`) and initializes `IAudioClient` off-thread, then enqueues `AddSink` / `RetireSink { slot_id }` messages through a FIFO staging queue into a lock-free `rtrb` command ring (`FANOUT_RING_CAP = 256`).
+   - Capture links/unlinks `Box<SinkSlotInner>` nodes in place with zero heap allocations, zero deallocations, and zero panics, pushing retired nodes to `retired_tx` (or an O(1) intrusive `pending_retire_head` list if `retired_tx` is temporarily full).
+   - Retired sinks and `SinkTelemetryHandle`s are reclaimed and freed exclusively on the control thread (`retired_rx` + `drain_for_shutdown()`).
 3. **Universal `IAudioClient` Shared-Mode Event-Driven Baseline**:
    - Renderers use `IAudioClient` shared mode with `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`.
    - `IAudioClient3` is **not** used unconditionally because it rejects `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` and fails on many Bluetooth/HDMI audio drivers.
@@ -40,6 +41,6 @@ Multi-Audio must capture live system audio and stream it simultaneously to heter
 
 ## Consequences
 
-- Multi-sink routing remains glitch-free even when one Bluetooth headset powers off (`AUDCLNT_E_DEVICE_INVALIDATED`) or switches between A2DP and HFP.
-- Memory footprint remains bounded and predictable because all audio-path buffers are pre-allocated on sink creation.
-- Requires dedicated speaker-less simulation tests (`tests/audio_sim/`) to validate PI drift stability and hot-plug slot reclamation before hardware testing.
+- Multi-sink routing scales cleanly to arbitrarily many (`N`) connected output endpoints while remaining glitch-free even when one Bluetooth headset powers off (`AUDCLNT_E_DEVICE_INVALIDATED`) or switches between A2DP and HFP.
+- Memory footprint remains bounded per active sink and deterministic on audio threads because all audio-path buffers and intrusive fan-out nodes are pre-allocated off-thread on sink creation.
+- Requires dedicated speaker-less simulation tests (`tests/audio_sim/`) to validate PI drift stability, `> 16`-sink zero-allocation scaling, and hot-plug slot reclamation before hardware testing.

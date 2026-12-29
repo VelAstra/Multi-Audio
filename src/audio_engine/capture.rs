@@ -443,7 +443,7 @@ fn capture_thread_main(
         }
         if wait == WAIT_TIMEOUT {
             // Drain pending AddSink / RetireSink commands and decay master meters during silence.
-            fanout.process_capture_quantum(&[], true, &telemetry.master, &telemetry.slots);
+            fanout.process_capture_quantum(&[], true, &telemetry.master);
         }
 
         loop {
@@ -479,12 +479,7 @@ fn capture_thread_main(
                     while remaining > 0 {
                         let chunk = remaining.min(staging_stereo.len());
                         if let Some(slice) = staging_stereo.get(..chunk) {
-                            fanout.process_capture_quantum(
-                                slice,
-                                true,
-                                &telemetry.master,
-                                &telemetry.slots,
-                            );
+                            fanout.process_capture_quantum(slice, true, &telemetry.master);
                         }
                         remaining -= chunk;
                     }
@@ -514,7 +509,6 @@ fn capture_thread_main(
                                         valid_out,
                                         false,
                                         &telemetry.master,
-                                        &telemetry.slots,
                                     );
                                 }
                             }

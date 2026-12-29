@@ -20,7 +20,7 @@ Multi-Audio (`v0.1.0`) is a native Windows 10/11 desktop utility that captures l
 
 ## Features & Capabilities
 
-- **Simultaneous Multi-Device Output**: Route system audio at the same time to built-in laptop speakers, wired headphones, USB DACs, HDMI/DisplayPort displays, and **2+ concurrent Bluetooth A2DP speakers or headphones** (up to 16 active slots).
+- **Simultaneous Multi-Device Output**: Route system audio at the same time to arbitrarily many (`N`) connected output devices—including built-in laptop speakers, wired headphones, USB DACs, HDMI/DisplayPort displays, and **2+ concurrent Bluetooth A2DP speakers or headphones**—with no fixed slot limit.
 - **Per-Device Audio Controls**:
   - **Enable / Disable** toggle per output device.
   - **Independent Volume Slider (`0%–200%`)** with smooth `10 ms` anti-zipper gain ramping and soft-clip knee protection.
@@ -158,7 +158,7 @@ Bluetooth audio codecs (SBC, AAC, aptX, LDAC) inherently add **~120–250 ms** o
 # 1. Audit local toolchain & environment
 .\scripts\check-env.ps1
 
-# 2. Run formatting, clippy (-D warnings), and all 51 unit, integration, and speaker-less audio simulation tests
+# 2. Run formatting, clippy (-D warnings), and all unit, integration, and speaker-less audio simulation tests
 .\scripts\test.ps1
 
 # 3. Build optimized release Multi-Audio.exe

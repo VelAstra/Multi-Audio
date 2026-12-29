@@ -25,6 +25,7 @@ const CMD_MASTER_MUTE: u32 = 101;
 const CMD_EXIT: u32 = 102;
 const CMD_PROFILE_BASE: u32 = 1000;
 const CMD_DEVICE_BASE: u32 = 2000;
+const MAX_DEVICE_MENU_ITEMS: usize = (u16::MAX as u32 - CMD_DEVICE_BASE) as usize + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
@@ -223,8 +224,8 @@ impl TrayManager {
             }
             let _ = AppendMenuW(hmenu, MF_POPUP, profiles_menu.0 as usize, w!("Profiles"));
 
-            // Devices submenu
-            for (idx, dev) in model.devices.iter().enumerate() {
+            // Devices submenu (bounded only by Win32 16-bit WM_COMMAND / menu ID space)
+            for (idx, dev) in model.devices.iter().take(MAX_DEVICE_MENU_ITEMS).enumerate() {
                 let mut flags = MF_STRING
                     | if dev.enabled && !dev.blocked {
                         MF_CHECKED
@@ -291,7 +292,7 @@ impl TrayManager {
                     .profiles
                     .get((n - CMD_PROFILE_BASE) as usize)
                     .map(|p| TrayAction::SelectProfile(p.id.clone())),
-                n if n >= CMD_DEVICE_BASE => model
+                n if (CMD_DEVICE_BASE..=u32::from(u16::MAX)).contains(&n) => model
                     .devices
                     .get((n - CMD_DEVICE_BASE) as usize)
                     .map(|d| TrayAction::ToggleDevice(d.endpoint_id.clone())),
@@ -311,9 +312,17 @@ impl TrayManager {
             ..Default::default()
         };
 
-        let utf16: Vec<u16> = tooltip.encode_utf16().collect();
-        let copy_len = utf16.len().min(nid.szTip.len().saturating_sub(1));
-        nid.szTip[..copy_len].copy_from_slice(&utf16[..copy_len]);
+        let max_units = nid.szTip.len().saturating_sub(1);
+        let mut copy_len = 0usize;
+        let mut utf16_buf = [0u16; 2];
+        for ch in tooltip.chars() {
+            let units = ch.encode_utf16(&mut utf16_buf);
+            if copy_len + units.len() > max_units {
+                break;
+            }
+            nid.szTip[copy_len..copy_len + units.len()].copy_from_slice(units);
+            copy_len += units.len();
+        }
         nid.szTip[copy_len] = 0;
         nid
     }

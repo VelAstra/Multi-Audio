@@ -3,7 +3,7 @@ use crate::core::dsp::{
 };
 use crate::core::resampler::{DriftPiController, WindowedSincResampler};
 use crate::core::types::{
-    AtomicMasterTelemetry, AtomicSinkTelemetry, MAX_DELAY_MS, MAX_SINKS, MIN_DB_X10,
+    AtomicMasterTelemetry, AtomicSinkTelemetry, SinkTelemetryHandle, MAX_DELAY_MS, MIN_DB_X10,
 };
 use std::fmt;
 use std::sync::atomic::Ordering;
@@ -12,21 +12,58 @@ pub const CHUNK_FRAMES: usize = 512;
 const STAGING_CAP: usize = 4096;
 const GAIN_RAMP_MS: f32 = 10.0;
 
+pub(crate) struct SinkSlotInner {
+    slot_id: u64,
+    telemetry: SinkTelemetryHandle,
+    producer: rtrb::Producer<[f32; 2]>,
+    next: Option<Box<SinkSlotInner>>,
+}
+
 pub struct SinkSlotProducer {
-    pub slot_id: u32,
-    pub telemetry_slot: usize,
-    pub producer: rtrb::Producer<[f32; 2]>,
+    inner: Box<SinkSlotInner>,
+}
+
+impl SinkSlotProducer {
+    pub fn new(
+        slot_id: u64,
+        telemetry: SinkTelemetryHandle,
+        producer: rtrb::Producer<[f32; 2]>,
+    ) -> Self {
+        Self {
+            inner: Box::new(SinkSlotInner {
+                slot_id,
+                telemetry,
+                producer,
+                next: None,
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn slot_id(&self) -> u64 {
+        self.inner.slot_id
+    }
+
+    #[inline]
+    pub fn telemetry(&self) -> &SinkTelemetryHandle {
+        &self.inner.telemetry
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> Box<SinkSlotInner> {
+        self.inner
+    }
 }
 
 pub enum CaptureControlCmd {
     AddSink(SinkSlotProducer),
-    RetireSink { slot_id: u32 },
+    RetireSink { slot_id: u64 },
     UpdateSourceSampleRate(u32),
 }
 
 pub struct CaptureFanOut {
-    slots: [Option<SinkSlotProducer>; MAX_SINKS],
-    pending_retire: [Option<SinkSlotProducer>; MAX_SINKS],
+    active_head: Option<Box<SinkSlotInner>>,
+    pending_retire_head: Option<Box<SinkSlotInner>>,
     cmd_rx: rtrb::Consumer<CaptureControlCmd>,
     retired_tx: rtrb::Producer<SinkSlotProducer>,
     master_meter: MeterBallistics,
@@ -39,8 +76,8 @@ impl CaptureFanOut {
         src_sample_rate_hz: u32,
     ) -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
-            pending_retire: std::array::from_fn(|_| None),
+            active_head: None,
+            pending_retire_head: None,
             cmd_rx,
             retired_tx,
             master_meter: MeterBallistics::new(src_sample_rate_hz.max(8_000)),
@@ -48,28 +85,28 @@ impl CaptureFanOut {
     }
 
     #[inline]
-    fn retire_slot(&mut self, slot: SinkSlotProducer) {
-        if let Err(rtrb::PushError::Full(returned)) = self.retired_tx.push(slot) {
-            for pending in &mut self.pending_retire {
-                if pending.is_none() {
-                    *pending = Some(returned);
-                    return;
-                }
-            }
-            // Control thread is guaranteed to size retired_tx >= MAX_SINKS * 2;
-            // if unreachable overflow occurs, store cannot drop on capture thread unless forced.
-            // Keep first pending slot untouched; this branch is unreachable under MAX_SINKS invariant.
-            let _ = returned;
+    fn retire_node(&mut self, mut node: Box<SinkSlotInner>) {
+        node.next = None;
+        if let Err(rtrb::PushError::Full(returned)) =
+            self.retired_tx.push(SinkSlotProducer { inner: node })
+        {
+            let mut back = returned.into_inner();
+            back.next = self.pending_retire_head.take();
+            self.pending_retire_head = Some(back);
         }
     }
 
     #[inline]
     fn flush_pending_retire(&mut self) {
-        for pending in &mut self.pending_retire {
-            if let Some(slot) = pending.take() {
-                if let Err(rtrb::PushError::Full(returned)) = self.retired_tx.push(slot) {
-                    *pending = Some(returned);
-                }
+        while let Some(mut node) = self.pending_retire_head.take() {
+            self.pending_retire_head = node.next.take();
+            if let Err(rtrb::PushError::Full(returned)) =
+                self.retired_tx.push(SinkSlotProducer { inner: node })
+            {
+                let mut back = returned.into_inner();
+                back.next = self.pending_retire_head.take();
+                self.pending_retire_head = Some(back);
+                break;
             }
         }
     }
@@ -79,44 +116,36 @@ impl CaptureFanOut {
         while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
                 CaptureControlCmd::AddSink(new_slot) => {
-                    let mut existing_idx = None;
-                    let mut free_idx = None;
-                    for (idx, entry) in self.slots.iter().enumerate() {
-                        match entry {
-                            Some(s) if s.slot_id == new_slot.slot_id => {
-                                existing_idx = Some(idx);
-                                break;
-                            }
-                            None if free_idx.is_none() => {
-                                free_idx = Some(idx);
-                            }
-                            _ => {}
+                    let mut new_node = new_slot.into_inner();
+                    new_node.next = None;
+                    let id = new_node.slot_id;
+
+                    let mut cursor = &mut self.active_head;
+                    while matches!(cursor, Some(ref n) if n.slot_id != id) {
+                        if let Some(ref mut n) = *cursor {
+                            cursor = &mut n.next;
                         }
                     }
 
-                    if let Some(idx) = existing_idx {
-                        if let Some(target) = self.slots.get_mut(idx) {
-                            let old = target.replace(new_slot);
-                            if let Some(old_slot) = old {
-                                self.retire_slot(old_slot);
-                            }
-                        }
-                    } else if let Some(idx) = free_idx {
-                        if let Some(target) = self.slots.get_mut(idx) {
-                            *target = Some(new_slot);
-                        }
+                    if let Some(mut old) = cursor.take() {
+                        new_node.next = old.next.take();
+                        *cursor = Some(new_node);
+                        self.retire_node(old);
                     } else {
-                        self.retire_slot(new_slot);
+                        *cursor = Some(new_node);
                     }
                 }
                 CaptureControlCmd::RetireSink { slot_id } => {
-                    for entry in &mut self.slots {
-                        if matches!(entry, Some(s) if s.slot_id == slot_id) {
-                            if let Some(old_slot) = entry.take() {
-                                self.retire_slot(old_slot);
-                            }
-                            break;
+                    let mut cursor = &mut self.active_head;
+                    while matches!(cursor, Some(ref n) if n.slot_id != slot_id) {
+                        if let Some(ref mut n) = *cursor {
+                            cursor = &mut n.next;
                         }
+                    }
+
+                    if let Some(mut old) = cursor.take() {
+                        *cursor = old.next.take();
+                        self.retire_node(old);
                     }
                 }
                 CaptureControlCmd::UpdateSourceSampleRate(new_hz) => {
@@ -136,7 +165,6 @@ impl CaptureFanOut {
         stereo_frames: &[[f32; 2]],
         silent: bool,
         master_telemetry: &AtomicMasterTelemetry,
-        sink_slots: &[AtomicSinkTelemetry; MAX_SINKS],
     ) {
         self.flush_pending_retire();
         self.drain_commands(master_telemetry);
@@ -155,18 +183,13 @@ impl CaptureFanOut {
         }
 
         let frame_count = stereo_frames.len();
-        for entry in &mut self.slots {
-            let Some(slot) = entry.as_mut() else {
-                continue;
-            };
-
+        let mut cursor = self.active_head.as_deref_mut();
+        while let Some(slot) = cursor {
             let avail = slot.producer.slots();
             let to_write = avail.min(frame_count);
 
             if to_write < frame_count {
-                if let Some(telem) = sink_slots.get(slot.telemetry_slot) {
-                    telem.overruns.fetch_add(1, Ordering::Relaxed);
-                }
+                slot.telemetry.overruns.fetch_add(1, Ordering::Relaxed);
             }
 
             if to_write > 0 {
@@ -183,22 +206,32 @@ impl CaptureFanOut {
                     }
                 }
             }
+
+            cursor = slot.next.as_deref_mut();
         }
+    }
+
+    pub fn active_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut cursor = self.active_head.as_deref();
+        while let Some(slot) = cursor {
+            count += 1;
+            cursor = slot.next.as_deref();
+        }
+        count
     }
 
     /// Reclaims all remaining `SinkSlotProducer` handles strictly off the capture thread
     /// (called by the MTA control thread after the capture thread exits).
     pub fn drain_for_shutdown(mut self) -> Vec<SinkSlotProducer> {
         let mut drained = Vec::new();
-        for entry in &mut self.slots {
-            if let Some(slot) = entry.take() {
-                drained.push(slot);
-            }
+        while let Some(mut node) = self.active_head.take() {
+            self.active_head = node.next.take();
+            drained.push(SinkSlotProducer { inner: node });
         }
-        for pending in &mut self.pending_retire {
-            if let Some(slot) = pending.take() {
-                drained.push(slot);
-            }
+        while let Some(mut node) = self.pending_retire_head.take() {
+            self.pending_retire_head = node.next.take();
+            drained.push(SinkSlotProducer { inner: node });
         }
         while let Ok(cmd) = self.cmd_rx.pop() {
             if let CaptureControlCmd::AddSink(slot) = cmd {
@@ -206,6 +239,17 @@ impl CaptureFanOut {
             }
         }
         drained
+    }
+}
+
+impl Drop for CaptureFanOut {
+    fn drop(&mut self) {
+        while let Some(mut node) = self.active_head.take() {
+            self.active_head = node.next.take();
+        }
+        while let Some(mut node) = self.pending_retire_head.take() {
+            self.pending_retire_head = node.next.take();
+        }
     }
 }
 
@@ -492,25 +536,27 @@ mod tests {
         let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
         let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, 48_000);
 
+        let sink_telemetry = SinkTelemetryHandle::new_inactive();
+        sink_telemetry.set_state(SinkRuntimeState::ActiveStreaming);
+        sink_telemetry.store_params(100, false, 0);
+        sink_telemetry.store_target_fill_frames(1440);
+
         let (prod, mut cons) = rtrb::RingBuffer::<[f32; 2]>::new(4096);
         cmd_tx
-            .push(CaptureControlCmd::AddSink(SinkSlotProducer {
-                slot_id: 1,
-                telemetry_slot: 0,
-                producer: prod,
-            }))
+            .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
+                1,
+                sink_telemetry.clone(),
+                prod,
+            )))
             .unwrap();
-
-        telemetry.slots[0].set_state(SinkRuntimeState::ActiveStreaming);
-        telemetry.slots[0].store_params(100, false, 0);
-        telemetry.slots[0].store_target_fill_frames(1440);
 
         let mut dsp = SinkDspProcessor::new(48_000, 48_000, 1440);
         let src_chunk = vec![[0.25_f32, -0.25_f32]; 1024];
 
         for _ in 0..4 {
-            fanout.process_capture_quantum(&src_chunk, false, &telemetry.master, &telemetry.slots);
+            fanout.process_capture_quantum(&src_chunk, false, &telemetry.master);
         }
+        assert_eq!(fanout.active_count(), 1);
 
         // Test > CHUNK_FRAMES render quantum (e.g., 1024 frames = 2 * 512)
         let mut out = vec![0.0_f32; 1024 * 2];
@@ -519,7 +565,7 @@ mod tests {
             1024,
             2,
             &mut out,
-            &telemetry.slots[0],
+            &sink_telemetry,
             &telemetry.master,
         );
         assert!(!silent);
@@ -530,7 +576,8 @@ mod tests {
         cmd_tx
             .push(CaptureControlCmd::RetireSink { slot_id: 1 })
             .unwrap();
-        fanout.process_capture_quantum(&src_chunk, false, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&src_chunk, false, &telemetry.master);
+        assert_eq!(fanout.active_count(), 0);
         assert!(retired_rx.pop().is_ok());
 
         let drained = fanout.drain_for_shutdown();

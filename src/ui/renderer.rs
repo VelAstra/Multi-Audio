@@ -1120,7 +1120,7 @@ unsafe fn draw_device_card(
     );
 
     let ppm = (row.drift_ppm_x10 as f32) * 0.1;
-    let telem_str = if row.telemetry_slot.is_some() {
+    let telem_str = if row.telemetry.is_some() {
         format!("{ppm:+.0} ppm · {}%", row.buffer_fill_pct)
     } else {
         "idle".to_string()

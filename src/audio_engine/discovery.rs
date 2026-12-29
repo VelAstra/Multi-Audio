@@ -253,7 +253,7 @@ pub fn enumerate_render_devices(
                 is_default_render,
                 is_online: true,
                 blocked_by_feedback_guard,
-                telemetry_slot: None,
+                telemetry: None,
             },
         });
     }

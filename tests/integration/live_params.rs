@@ -1,7 +1,7 @@
 use multi_audio::core::pipeline::{
     CaptureControlCmd, CaptureFanOut, SinkDspProcessor, SinkSlotProducer,
 };
-use multi_audio::core::types::{SharedTelemetryTable, SinkRuntimeState};
+use multi_audio::core::types::{SharedTelemetryTable, SinkRuntimeState, SinkTelemetryHandle};
 use std::sync::atomic::Ordering;
 
 fn peak_abs(buf: &[f32]) -> f32 {
@@ -11,22 +11,23 @@ fn peak_abs(buf: &[f32]) -> f32 {
 #[test]
 fn live_telemetry_param_updates_propagate_to_sink_dsp() {
     let telemetry = SharedTelemetryTable::new(48_000);
+    let sink_telem = SinkTelemetryHandle::new_inactive();
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(16);
     let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, 48_000);
 
     let (prod, mut cons) = rtrb::RingBuffer::<[f32; 2]>::new(16_384);
     cmd_tx
-        .push(CaptureControlCmd::AddSink(SinkSlotProducer {
-            slot_id: 1,
-            telemetry_slot: 0,
-            producer: prod,
-        }))
+        .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
+            1,
+            sink_telem.clone(),
+            prod,
+        )))
         .unwrap();
 
-    telemetry.slots[0].set_state(SinkRuntimeState::ActiveStreaming);
-    telemetry.slots[0].store_params(100, false, 0);
-    telemetry.slots[0].store_target_fill_frames(1440);
+    sink_telem.set_state(SinkRuntimeState::ActiveStreaming);
+    sink_telem.store_params(100, false, 0);
+    sink_telem.store_target_fill_frames(1440);
 
     let mut dsp = SinkDspProcessor::new(48_000, 48_000, 1440);
     let mut phase = 0.0_f64;
@@ -40,7 +41,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
             *frame = [s, s];
             phase += step;
         }
-        fanout.process_capture_quantum(&chunk, false, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&chunk, false, &telemetry.master);
     };
 
     // Prime buffer (~40 ms)
@@ -56,7 +57,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
         assert!(!silent);
@@ -65,7 +66,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
     assert!((0.35..=0.45).contains(&peak_100), "peak_100={peak_100}");
 
     // 2. SetSinkVolume -> 50%
-    telemetry.slots[0].store_params(50, false, 0);
+    sink_telem.store_params(50, false, 0);
     for _ in 0..3 {
         push_480(48_000, &mut fanout);
         dsp.process_render_quantum(
@@ -73,7 +74,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
     }
@@ -81,7 +82,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
     assert!((0.16..=0.24).contains(&peak_50), "peak_50={peak_50}");
 
     // 3. SetSinkMuted -> true -> ramps down and returns silent=true
-    telemetry.slots[0].store_params(50, true, 0);
+    sink_telem.store_params(50, true, 0);
     let mut last_silent = false;
     for _ in 0..4 {
         push_480(48_000, &mut fanout);
@@ -90,7 +91,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
     }
@@ -98,7 +99,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
     assert!(peak_abs(&render_buf) <= 1e-6);
 
     // 4. Unmute + SetMasterMute -> true -> stays silent
-    telemetry.slots[0].store_params(100, false, 0);
+    sink_telem.store_params(100, false, 0);
     telemetry.master.master_muted.store(true, Ordering::Relaxed);
     for _ in 0..3 {
         push_480(48_000, &mut fanout);
@@ -107,7 +108,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
     }
@@ -118,7 +119,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
         .master
         .master_muted
         .store(false, Ordering::Relaxed);
-    telemetry.slots[0].store_params(100, false, 25);
+    sink_telem.store_params(100, false, 25);
     cmd_tx
         .push(CaptureControlCmd::UpdateSourceSampleRate(96_000))
         .unwrap();
@@ -131,7 +132,7 @@ fn live_telemetry_param_updates_propagate_to_sink_dsp() {
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
     }
@@ -161,22 +162,23 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
     assert!(target_44 < cap_44);
 
     let telemetry = SharedTelemetryTable::new(sr_low);
+    let sink_telem = SinkTelemetryHandle::new_inactive();
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(32);
     let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, sr_low);
 
     let (prod_44, mut cons_44) = rtrb::RingBuffer::<[f32; 2]>::new(cap_44);
     cmd_tx
-        .push(CaptureControlCmd::AddSink(SinkSlotProducer {
-            slot_id: 1,
-            telemetry_slot: 0,
-            producer: prod_44,
-        }))
+        .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
+            1,
+            sink_telem.clone(),
+            prod_44,
+        )))
         .unwrap();
 
-    telemetry.slots[0].set_state(SinkRuntimeState::ActiveStreaming);
-    telemetry.slots[0].store_params(100, false, 0);
-    telemetry.slots[0].store_target_fill_frames(target_44 as u32);
+    sink_telem.set_state(SinkRuntimeState::ActiveStreaming);
+    sink_telem.store_params(100, false, 0);
+    sink_telem.store_target_fill_frames(target_44 as u32);
 
     let mut dsp = SinkDspProcessor::new(sr_low, 48_000, target_44);
     let mut phase = 0.0_f64;
@@ -190,7 +192,7 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
             *frame = [s, s];
             phase += step;
         }
-        fanout.process_capture_quantum(&chunk, false, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&chunk, false, &telemetry.master);
     };
 
     // Prime ~140 ms at 44_100 Hz (14 * 441 = 6174 frames) and render a few quanta.
@@ -204,12 +206,12 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
         assert!(!silent);
     }
-    assert_eq!(telemetry.slots[0].load_snapshot().overruns, 0);
+    assert_eq!(sink_telem.load_snapshot().overruns, 0);
 
     // 2. Step up source sample rate: 44_100 -> 192_000 Hz.
     //    Retire old ring, update source sample rate, and re-allocate BT 480 ms ring:
@@ -231,13 +233,13 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
         .unwrap();
 
     let (prod_192, mut cons_192) = rtrb::RingBuffer::<[f32; 2]>::new(cap_192);
-    telemetry.slots[0].store_target_fill_frames(target_192 as u32);
+    sink_telem.store_target_fill_frames(target_192 as u32);
     cmd_tx
-        .push(CaptureControlCmd::AddSink(SinkSlotProducer {
-            slot_id: 2,
-            telemetry_slot: 0,
-            producer: prod_192,
-        }))
+        .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
+            2,
+            sink_telem.clone(),
+            prod_192,
+        )))
         .unwrap();
 
     // Prime ~140 ms at 192_000 Hz (14 * 1920 = 26_880 frames) in 480-frame quanta.
@@ -248,7 +250,7 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
     let retired = retired_rx
         .pop()
         .expect("old 44.1 kHz sink producer should be retired");
-    assert_eq!(retired.slot_id, 1);
+    assert_eq!(retired.slot_id(), 1);
     drop(retired);
     drop(cons_44);
 
@@ -263,7 +265,7 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink_telem,
             &telemetry.master,
         );
         assert!(render_buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
@@ -271,10 +273,10 @@ fn source_sample_rate_step_up_44100_to_192000_reallocates_bt_ring_without_overru
 
     assert!(!last_silent);
     assert_eq!(telemetry.master.load_snapshot().src_sample_rate_hz, 192_000);
-    assert_eq!(telemetry.slots[0].load_snapshot().overruns, 0);
+    assert_eq!(sink_telem.load_snapshot().overruns, 0);
     assert!(peak_abs(&render_buf) > 0.2);
 
     let drained = fanout.drain_for_shutdown();
     assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].slot_id, 2);
+    assert_eq!(drained[0].slot_id(), 2);
 }

@@ -14,21 +14,21 @@ use crate::core::guard::validate_sink_activation;
 use crate::core::pipeline::{CaptureControlCmd, CaptureFanOut, SinkSlotProducer};
 use crate::core::types::{
     AppConfig, CaptureModeStatus, DeviceDescriptor, DeviceTransportKind, EndpointId, EngineCommand,
-    EngineEvent, RoutingProfile, SharedTelemetryTable, SinkConfig, SinkRuntimeState, MAX_DELAY_MS,
-    MAX_SINKS, MAX_VOLUME_PERCENT,
+    EngineEvent, RoutingProfile, SharedTelemetryTable, SinkConfig, SinkRuntimeState,
+    SinkTelemetryHandle, MAX_DELAY_MS, MAX_VOLUME_PERCENT,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, DEVICE_STATE_ACTIVE};
 use windows::Win32::System::Threading::WaitForSingleObject;
 
 const CONTROL_IDLE_WAIT_MS: u32 = 250;
 const RECONNECT_MAX_BACKOFF_SECS: u32 = 8;
+const FANOUT_RING_CAP: usize = 256;
 
 #[inline]
 fn normalize_id(id: &str) -> String {
@@ -37,8 +37,8 @@ fn normalize_id(id: &str) -> String {
 
 struct ActiveSink {
     endpoint_id: EndpointId,
-    slot_id: u32,
-    telemetry_slot: usize,
+    slot_id: u64,
+    telemetry: SinkTelemetryHandle,
     transport: DeviceTransportKind,
     handle: RenderThreadHandle,
 }
@@ -57,13 +57,14 @@ struct ControlState {
     cmd_rx: Receiver<EngineCommand>,
     hotplug_rx: Receiver<HotPlugEvent>,
     render_exit_rx: Receiver<RenderExitReport>,
-    render_exit_tx: SyncSender<RenderExitReport>,
+    render_exit_tx: Sender<RenderExitReport>,
     capture_exit_rx: Receiver<CaptureExitReport>,
     capture_exit_tx: SyncSender<CaptureExitReport>,
     wake_event: Arc<WinEvent>,
     shutdown_flag: Arc<AtomicBool>,
 
     fanout_cmd_tx: rtrb::Producer<CaptureControlCmd>,
+    pending_fanout_cmds: VecDeque<CaptureControlCmd>,
     retired_rx: rtrb::Consumer<SinkSlotProducer>,
 
     capture_handle: Option<CaptureThreadHandle>,
@@ -72,8 +73,7 @@ struct ControlState {
     captured_endpoint_id: Option<String>,
     src_sample_rate_hz: u32,
 
-    slot_in_use: [bool; MAX_SINKS],
-    next_slot_id: u32,
+    next_slot_id: u64,
     active_sinks: HashMap<String, ActiveSink>,
     desired_sinks: HashMap<String, SinkConfig>,
     online_devices: HashMap<String, DiscoveredDevice>,
@@ -161,7 +161,7 @@ fn control_thread_main(
         }
     };
 
-    let (hotplug_tx, hotplug_rx) = mpsc::sync_channel::<HotPlugEvent>(256);
+    let (hotplug_tx, hotplug_rx) = mpsc::sync_channel::<HotPlugEvent>(1024);
     let _hotplug_reg = match HotPlugRegistration::register(
         enumerator.clone(),
         hotplug_tx,
@@ -174,11 +174,12 @@ fn control_thread_main(
         }
     };
 
-    let (fanout_cmd_tx, fanout_cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(64);
-    let (retired_tx, retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (fanout_cmd_tx, fanout_cmd_rx) =
+        rtrb::RingBuffer::<CaptureControlCmd>::new(FANOUT_RING_CAP);
+    let (retired_tx, retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(FANOUT_RING_CAP);
     let initial_fanout = CaptureFanOut::new(fanout_cmd_rx, retired_tx, 48_000);
 
-    let (render_exit_tx, render_exit_rx) = mpsc::sync_channel::<RenderExitReport>(64);
+    let (render_exit_tx, render_exit_rx) = mpsc::channel::<RenderExitReport>();
     let (capture_exit_tx, capture_exit_rx) = mpsc::sync_channel::<CaptureExitReport>(8);
 
     telemetry
@@ -199,13 +200,13 @@ fn control_thread_main(
         wake_event,
         shutdown_flag,
         fanout_cmd_tx,
+        pending_fanout_cmds: VecDeque::new(),
         retired_rx,
         capture_handle: None,
         idle_fanout: Some(initial_fanout),
         capture_mode: CaptureModeStatus::Error { hresult: 0 },
         captured_endpoint_id: None,
         src_sample_rate_hz: 48_000,
-        slot_in_use: [false; MAX_SINKS],
         next_slot_id: 1,
         active_sinks: HashMap::new(),
         desired_sinks: HashMap::new(),
@@ -237,6 +238,7 @@ fn control_thread_main(
     // Main MTA control loop.
     loop {
         state.reclaim_retired_producers();
+        state.flush_fanout_cmds();
 
         // Reset manual-reset event BEFORE draining queues to avoid missed wakeups.
         state.wake_event.reset();
@@ -258,6 +260,8 @@ fn control_thread_main(
         }
 
         state.process_reconnect_timers();
+        state.flush_fanout_cmds();
+        state.reclaim_retired_producers();
 
         let wait_ms = state.compute_next_wait_ms();
         if !state.shutdown_flag.load(Ordering::Acquire) {
@@ -278,6 +282,26 @@ impl ControlState {
     fn reclaim_retired_producers(&mut self) {
         while let Ok(retired) = self.retired_rx.pop() {
             drop(retired);
+        }
+    }
+
+    fn flush_fanout_cmds(&mut self) {
+        while let Some(cmd) = self.pending_fanout_cmds.pop_front() {
+            if let Err(rtrb::PushError::Full(cmd)) = self.fanout_cmd_tx.push(cmd) {
+                self.pending_fanout_cmds.push_front(cmd);
+                break;
+            }
+        }
+    }
+
+    fn enqueue_fanout_cmd(&mut self, cmd: CaptureControlCmd) {
+        self.flush_fanout_cmds();
+        if self.pending_fanout_cmds.is_empty() {
+            if let Err(rtrb::PushError::Full(cmd)) = self.fanout_cmd_tx.push(cmd) {
+                self.pending_fanout_cmds.push_back(cmd);
+            }
+        } else {
+            self.pending_fanout_cmds.push_back(cmd);
         }
     }
 
@@ -310,10 +334,11 @@ impl ControlState {
                 if let Some(returned_fanout) = fanout {
                     self.idle_fanout = Some(returned_fanout);
                 } else {
+                    self.pending_fanout_cmds.clear();
                     let (fanout_cmd_tx, fanout_cmd_rx) =
-                        rtrb::RingBuffer::<CaptureControlCmd>::new(64);
+                        rtrb::RingBuffer::<CaptureControlCmd>::new(FANOUT_RING_CAP);
                     let (retired_tx, retired_rx) =
-                        rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+                        rtrb::RingBuffer::<SinkSlotProducer>::new(FANOUT_RING_CAP);
                     self.fanout_cmd_tx = fanout_cmd_tx;
                     self.retired_rx = retired_rx;
                     self.idle_fanout = Some(CaptureFanOut::new(
@@ -361,9 +386,7 @@ impl ControlState {
             .master
             .src_sample_rate_hz
             .store(rate, Ordering::Relaxed);
-        let _ = self
-            .fanout_cmd_tx
-            .push(CaptureControlCmd::UpdateSourceSampleRate(rate));
+        self.enqueue_fanout_cmd(CaptureControlCmd::UpdateSourceSampleRate(rate));
 
         if rate_changed && !self.active_sinks.is_empty() {
             // Retire and re-activate all active sinks off-thread so SPSC ring buffers
@@ -371,17 +394,22 @@ impl ControlState {
             let old_sinks: Vec<(String, ActiveSink)> = self.active_sinks.drain().collect();
             for (_, active) in &old_sinks {
                 active.handle.request_stop();
-                let _ = self.fanout_cmd_tx.push(CaptureControlCmd::RetireSink {
+                self.enqueue_fanout_cmd(CaptureControlCmd::RetireSink {
                     slot_id: active.slot_id,
                 });
             }
             let mut reactivate = Vec::with_capacity(old_sinks.len());
+            let mut retired_telemetry = Vec::with_capacity(old_sinks.len());
             for (key, active) in old_sinks {
                 active.handle.join();
-                self.release_telemetry_slot(active.telemetry_slot);
+                active.telemetry.set_state(SinkRuntimeState::Inactive);
+                active.telemetry.reset_metrics();
+                retired_telemetry.push(active.telemetry);
                 reactivate.push((key, active.endpoint_id));
             }
+            self.flush_fanout_cmds();
             self.reclaim_retired_producers();
+            drop(retired_telemetry);
 
             for (key, endpoint_id) in reactivate {
                 if !self.try_activate_sink(&key)
@@ -396,7 +424,7 @@ impl ControlState {
                     self.emit_event(EngineEvent::SinkStateChanged {
                         endpoint_id,
                         state: SinkRuntimeState::OfflineSaved,
-                        telemetry_slot: None,
+                        telemetry: None,
                     });
                 }
             }
@@ -426,40 +454,23 @@ impl ControlState {
 
         for key in blocked_keys {
             if let Some(active) = self.active_sinks.remove(&key) {
-                let _ = self.fanout_cmd_tx.push(CaptureControlCmd::RetireSink {
+                self.enqueue_fanout_cmd(CaptureControlCmd::RetireSink {
                     slot_id: active.slot_id,
                 });
                 active.handle.join();
+                self.flush_fanout_cmds();
                 self.reclaim_retired_producers();
-                self.release_telemetry_slot(active.telemetry_slot);
+                active.telemetry.set_state(SinkRuntimeState::Inactive);
+                active.telemetry.reset_metrics();
+                drop(active.telemetry);
                 self.emit_event(EngineEvent::SinkStateChanged {
                     endpoint_id: active.endpoint_id,
                     state: SinkRuntimeState::BlockedByFeedbackGuard,
-                    telemetry_slot: None,
+                    telemetry: None,
                 });
             }
         }
         self.recompute_all_target_fills();
-    }
-
-    fn alloc_telemetry_slot(&mut self) -> Option<usize> {
-        for (idx, used) in self.slot_in_use.iter_mut().enumerate() {
-            if !*used {
-                *used = true;
-                return Some(idx);
-            }
-        }
-        None
-    }
-
-    fn release_telemetry_slot(&mut self, slot: usize) {
-        if let Some(telem) = self.telemetry.slots.get(slot) {
-            telem.set_state(SinkRuntimeState::Inactive);
-            telem.reset_metrics();
-        }
-        if let Some(used) = self.slot_in_use.get_mut(slot) {
-            *used = false;
-        }
     }
 
     fn recompute_all_target_fills(&self) {
@@ -477,9 +488,7 @@ impl ControlState {
                 active.transport.baseline_target_fill_ms()
             };
             let fill_frames = ((u64::from(fill_ms) * sr) / 1000).max(64) as u32;
-            if let Some(telem) = self.telemetry.slots.get(active.telemetry_slot) {
-                telem.store_target_fill_frames(fill_frames);
-            }
+            active.telemetry.store_target_fill_frames(fill_frames);
         }
     }
 
@@ -533,7 +542,7 @@ impl ControlState {
             self.emit_event(EngineEvent::SinkStateChanged {
                 endpoint_id,
                 state: SinkRuntimeState::OfflineSaved,
-                telemetry_slot: None,
+                telemetry: None,
             });
         }
 
@@ -547,7 +556,7 @@ impl ControlState {
         for key in &self.online_order {
             if let Some(dev) = self.online_devices.get(key) {
                 let mut desc = dev.descriptor.clone();
-                desc.telemetry_slot = self.active_sinks.get(key).map(|a| a.telemetry_slot);
+                desc.telemetry = self.active_sinks.get(key).map(|a| a.telemetry.clone());
                 desc.blocked_by_feedback_guard = validate_sink_activation(
                     self.capture_mode,
                     &desc.endpoint_id,
@@ -570,7 +579,7 @@ impl ControlState {
                     is_default_render: false,
                     is_online: false,
                     blocked_by_feedback_guard: false,
-                    telemetry_slot: None,
+                    telemetry: None,
                 });
             }
         }
@@ -602,25 +611,10 @@ impl ControlState {
             self.emit_event(EngineEvent::SinkStateChanged {
                 endpoint_id,
                 state: SinkRuntimeState::BlockedByFeedbackGuard,
-                telemetry_slot: None,
+                telemetry: None,
             });
             return false;
         }
-
-        let Some(telemetry_slot) = self.alloc_telemetry_slot() else {
-            if let Some(cfg) = self.desired_sinks.get_mut(key) {
-                cfg.enabled = false;
-            }
-            self.reconnect_queue.remove(key);
-            self.emit_event(EngineEvent::SinkStateChanged {
-                endpoint_id,
-                state: SinkRuntimeState::DeviceError {
-                    hresult: E_OUTOFMEMORY.0,
-                },
-                telemetry_slot: None,
-            });
-            return false;
-        };
 
         let cfg = self.desired_sinks.get(key).cloned().unwrap_or(SinkConfig {
             endpoint_id: endpoint_id.clone(),
@@ -654,34 +648,20 @@ impl ControlState {
         };
         let target_fill_frames = ((u64::from(fill_ms) * sr) / 1000).max(64) as usize;
 
-        if let Some(telem) = self.telemetry.slots.get(telemetry_slot) {
-            telem.reset_metrics();
-            telem.store_params(cfg.volume_percent, cfg.muted, cfg.delay_ms);
-            telem.store_target_fill_frames(target_fill_frames as u32);
-            telem.set_state(SinkRuntimeState::Starting);
-        }
+        let telemetry = SinkTelemetryHandle::new_inactive();
+        telemetry.store_params(cfg.volume_percent, cfg.muted, cfg.delay_ms);
+        telemetry.store_target_fill_frames(target_fill_frames as u32);
+        telemetry.set_state(SinkRuntimeState::Starting);
 
         let slot_id = self.next_slot_id;
         self.next_slot_id = self.next_slot_id.wrapping_add(1).max(1);
 
-        let slot_producer = SinkSlotProducer {
-            slot_id,
-            telemetry_slot,
-            producer,
-        };
-
-        if self
-            .fanout_cmd_tx
-            .push(CaptureControlCmd::AddSink(slot_producer))
-            .is_err()
-        {
-            self.release_telemetry_slot(telemetry_slot);
-            return false;
-        }
+        let slot_producer = SinkSlotProducer::new(slot_id, telemetry.clone(), producer);
+        self.enqueue_fanout_cmd(CaptureControlCmd::AddSink(slot_producer));
 
         let launch = RenderThreadLaunch {
             slot_id,
-            telemetry_slot,
+            sink_telemetry: telemetry.clone(),
             endpoint_id: endpoint_id.clone(),
             transport,
             src_sample_rate_hz: self.src_sample_rate_hz,
@@ -701,7 +681,7 @@ impl ControlState {
                     ActiveSink {
                         endpoint_id: endpoint_id.clone(),
                         slot_id,
-                        telemetry_slot,
+                        telemetry: telemetry.clone(),
                         transport,
                         handle,
                     },
@@ -717,22 +697,23 @@ impl ControlState {
                 self.emit_event(EngineEvent::SinkStateChanged {
                     endpoint_id,
                     state,
-                    telemetry_slot: Some(telemetry_slot),
+                    telemetry: Some(telemetry),
                 });
                 true
             }
             Err(err) => {
-                let _ = self
-                    .fanout_cmd_tx
-                    .push(CaptureControlCmd::RetireSink { slot_id });
+                self.enqueue_fanout_cmd(CaptureControlCmd::RetireSink { slot_id });
+                self.flush_fanout_cmds();
                 self.reclaim_retired_producers();
-                self.release_telemetry_slot(telemetry_slot);
+                telemetry.set_state(SinkRuntimeState::Inactive);
+                telemetry.reset_metrics();
+                drop(telemetry);
                 self.emit_event(EngineEvent::SinkStateChanged {
                     endpoint_id,
                     state: SinkRuntimeState::DeviceError {
                         hresult: err.code().0,
                     },
-                    telemetry_slot: None,
+                    telemetry: None,
                 });
                 false
             }
@@ -742,17 +723,20 @@ impl ControlState {
     fn deactivate_sink(&mut self, key: &str, final_state: SinkRuntimeState) {
         self.reconnect_queue.remove(key);
         if let Some(active) = self.active_sinks.remove(key) {
-            let _ = self.fanout_cmd_tx.push(CaptureControlCmd::RetireSink {
+            self.enqueue_fanout_cmd(CaptureControlCmd::RetireSink {
                 slot_id: active.slot_id,
             });
             active.handle.join();
+            self.flush_fanout_cmds();
             self.reclaim_retired_producers();
-            self.release_telemetry_slot(active.telemetry_slot);
+            active.telemetry.set_state(SinkRuntimeState::Inactive);
+            active.telemetry.reset_metrics();
+            drop(active.telemetry);
             self.recompute_all_target_fills();
             self.emit_event(EngineEvent::SinkStateChanged {
                 endpoint_id: active.endpoint_id,
                 state: final_state,
-                telemetry_slot: None,
+                telemetry: None,
             });
         }
     }
@@ -780,22 +764,22 @@ impl ControlState {
         // Update params on kept active sinks.
         for (key, active) in &self.active_sinks {
             if let Some(cfg) = self.desired_sinks.get(key) {
-                if let Some(telem) = self.telemetry.slots.get(active.telemetry_slot) {
-                    telem.store_params(cfg.volume_percent, cfg.muted, cfg.delay_ms);
-                    let new_state = if cfg.muted {
-                        SinkRuntimeState::Muted
-                    } else if active.transport == DeviceTransportKind::BluetoothHfp {
-                        SinkRuntimeState::HfpQualityWarning
-                    } else {
-                        SinkRuntimeState::ActiveStreaming
-                    };
-                    telem.set_state(new_state);
-                    self.emit_event(EngineEvent::SinkStateChanged {
-                        endpoint_id: active.endpoint_id.clone(),
-                        state: new_state,
-                        telemetry_slot: Some(active.telemetry_slot),
-                    });
-                }
+                active
+                    .telemetry
+                    .store_params(cfg.volume_percent, cfg.muted, cfg.delay_ms);
+                let new_state = if cfg.muted {
+                    SinkRuntimeState::Muted
+                } else if active.transport == DeviceTransportKind::BluetoothHfp {
+                    SinkRuntimeState::HfpQualityWarning
+                } else {
+                    SinkRuntimeState::ActiveStreaming
+                };
+                active.telemetry.set_state(new_state);
+                self.emit_event(EngineEvent::SinkStateChanged {
+                    endpoint_id: active.endpoint_id.clone(),
+                    state: new_state,
+                    telemetry: Some(active.telemetry.clone()),
+                });
             }
         }
 
@@ -817,7 +801,7 @@ impl ControlState {
                 self.emit_event(EngineEvent::SinkStateChanged {
                     endpoint_id: cfg.endpoint_id.clone(),
                     state: SinkRuntimeState::OfflineSaved,
-                    telemetry_slot: None,
+                    telemetry: None,
                 });
             }
         }
@@ -866,7 +850,7 @@ impl ControlState {
                             self.emit_event(EngineEvent::SinkStateChanged {
                                 endpoint_id,
                                 state: SinkRuntimeState::OfflineSaved,
-                                telemetry_slot: None,
+                                telemetry: None,
                             });
                         }
                     } else {
@@ -896,11 +880,9 @@ impl ControlState {
                     entry.volume_percent = clamped;
 
                     if let Some(active) = self.active_sinks.get(&key) {
-                        if let Some(telem) = self.telemetry.slots.get(active.telemetry_slot) {
-                            let muted = telem.muted.load(Ordering::Relaxed);
-                            let delay = telem.delay_ms.load(Ordering::Relaxed) as u16;
-                            telem.store_params(clamped, muted, delay);
-                        }
+                        let muted = active.telemetry.muted.load(Ordering::Relaxed);
+                        let delay = active.telemetry.delay_ms.load(Ordering::Relaxed) as u16;
+                        active.telemetry.store_params(clamped, muted, delay);
                     }
                 }
                 EngineCommand::SetSinkMuted { endpoint_id, muted } => {
@@ -921,22 +903,20 @@ impl ControlState {
                     entry.muted = muted;
 
                     if let Some(active) = self.active_sinks.get(&key) {
-                        if let Some(telem) = self.telemetry.slots.get(active.telemetry_slot) {
-                            telem.muted.store(muted, Ordering::Relaxed);
-                            let state = if muted {
-                                SinkRuntimeState::Muted
-                            } else if active.transport == DeviceTransportKind::BluetoothHfp {
-                                SinkRuntimeState::HfpQualityWarning
-                            } else {
-                                SinkRuntimeState::ActiveStreaming
-                            };
-                            telem.set_state(state);
-                            self.emit_event(EngineEvent::SinkStateChanged {
-                                endpoint_id: active.endpoint_id.clone(),
-                                state,
-                                telemetry_slot: Some(active.telemetry_slot),
-                            });
-                        }
+                        active.telemetry.muted.store(muted, Ordering::Relaxed);
+                        let state = if muted {
+                            SinkRuntimeState::Muted
+                        } else if active.transport == DeviceTransportKind::BluetoothHfp {
+                            SinkRuntimeState::HfpQualityWarning
+                        } else {
+                            SinkRuntimeState::ActiveStreaming
+                        };
+                        active.telemetry.set_state(state);
+                        self.emit_event(EngineEvent::SinkStateChanged {
+                            endpoint_id: active.endpoint_id.clone(),
+                            state,
+                            telemetry: Some(active.telemetry.clone()),
+                        });
                     }
                 }
                 EngineCommand::SetSinkDelayMs {
@@ -961,9 +941,10 @@ impl ControlState {
                     entry.delay_ms = clamped;
 
                     if let Some(active) = self.active_sinks.get(&key) {
-                        if let Some(telem) = self.telemetry.slots.get(active.telemetry_slot) {
-                            telem.delay_ms.store(u32::from(clamped), Ordering::Relaxed);
-                        }
+                        active
+                            .telemetry
+                            .delay_ms
+                            .store(u32::from(clamped), Ordering::Relaxed);
                     }
                 }
                 EngineCommand::ApplyProfile(profile) => {
@@ -1015,12 +996,16 @@ impl ControlState {
             };
 
             if let Some(active) = removed {
-                let _ = self.fanout_cmd_tx.push(CaptureControlCmd::RetireSink {
+                self.enqueue_fanout_cmd(CaptureControlCmd::RetireSink {
                     slot_id: active.slot_id,
                 });
                 active.handle.join();
+                self.flush_fanout_cmds();
                 self.reclaim_retired_producers();
-                self.release_telemetry_slot(active.telemetry_slot);
+                active.telemetry.set_state(SinkRuntimeState::Inactive);
+                active.telemetry.reset_metrics();
+                drop(report.sink_telemetry);
+                drop(active.telemetry);
                 self.recompute_all_target_fills();
 
                 match report.reason {
@@ -1044,13 +1029,13 @@ impl ControlState {
                             self.emit_event(EngineEvent::SinkStateChanged {
                                 endpoint_id: report.endpoint_id,
                                 state: SinkRuntimeState::Reconnecting { attempt },
-                                telemetry_slot: None,
+                                telemetry: None,
                             });
                         } else {
                             self.emit_event(EngineEvent::SinkStateChanged {
                                 endpoint_id: report.endpoint_id,
                                 state: SinkRuntimeState::Inactive,
-                                telemetry_slot: None,
+                                telemetry: None,
                             });
                         }
                         self.pending_refresh = true;
@@ -1059,7 +1044,7 @@ impl ControlState {
                         self.emit_event(EngineEvent::SinkStateChanged {
                             endpoint_id: report.endpoint_id,
                             state: SinkRuntimeState::DeviceError { hresult },
-                            telemetry_slot: None,
+                            telemetry: None,
                         });
                     }
                 }
@@ -1188,7 +1173,7 @@ impl ControlState {
                 Some(EngineEvent::SinkStateChanged {
                     endpoint_id: entry.endpoint_id.clone(),
                     state,
-                    telemetry_slot: None,
+                    telemetry: None,
                 })
             } else {
                 None
@@ -1229,6 +1214,10 @@ impl ControlState {
             }
         }
 
+        if self.capture_handle.is_some() && !self.pending_fanout_cmds.is_empty() {
+            min_ms = min_ms.min(10);
+        }
+
         min_ms
     }
 
@@ -1239,22 +1228,28 @@ impl ControlState {
         }
 
         let drained_sinks: Vec<(String, ActiveSink)> = self.active_sinks.drain().collect();
+        let mut retired_telemetry = Vec::with_capacity(drained_sinks.len());
         for (_key, active) in drained_sinks {
-            let _ = self.fanout_cmd_tx.push(CaptureControlCmd::RetireSink {
+            self.enqueue_fanout_cmd(CaptureControlCmd::RetireSink {
                 slot_id: active.slot_id,
             });
             active.handle.join();
-            self.release_telemetry_slot(active.telemetry_slot);
+            active.telemetry.set_state(SinkRuntimeState::Inactive);
+            active.telemetry.reset_metrics();
+            retired_telemetry.push(active.telemetry);
         }
+        self.flush_fanout_cmds();
 
         // 2. Stop capture thread and reclaim `CaptureFanOut` strictly on the control thread.
         self.stop_capture_and_reclaim_fanout();
 
-        // 3. Drop all retired and active `SinkSlotProducer`s safely off-thread.
+        // 3. Clear any unsent pending commands and drop all retired/active `SinkSlotProducer`s safely off-thread.
+        self.pending_fanout_cmds.clear();
         if let Some(fanout) = self.idle_fanout.take() {
             let drained = fanout.drain_for_shutdown();
             drop(drained);
         }
         self.reclaim_retired_producers();
+        drop(retired_telemetry);
     }
 }

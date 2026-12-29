@@ -513,9 +513,9 @@ impl WindowApp {
                     EngineEvent::SinkStateChanged {
                         endpoint_id,
                         state,
-                        telemetry_slot,
+                        telemetry,
                     } => {
-                        st.apply_sink_state_changed(&endpoint_id, state, telemetry_slot);
+                        st.apply_sink_state_changed(&endpoint_id, state, telemetry);
                     }
                     EngineEvent::CaptureHealthChanged(mode) => {
                         st.capture_mode = mode;
@@ -660,7 +660,7 @@ impl WindowApp {
                             row.enabled = new;
                             if !new {
                                 row.runtime_state = crate::core::types::SinkRuntimeState::Inactive;
-                                row.telemetry_slot = None;
+                                row.telemetry = None;
                             } else if row.runtime_state
                                 == crate::core::types::SinkRuntimeState::Inactive
                             {

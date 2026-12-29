@@ -12,7 +12,7 @@ use multi_audio::core::pipeline::{
     SinkSlotProducer,
 };
 use multi_audio::core::types::{
-    DeviceTransportKind, SharedTelemetryTable, SinkRuntimeState, MAX_SINKS,
+    DeviceTransportKind, SharedTelemetryTable, SinkRuntimeState, SinkTelemetryHandle,
 };
 use std::sync::atomic::Ordering;
 
@@ -21,8 +21,8 @@ fn frames_for_ms(sample_rate_hz: u32, ms: u32) -> usize {
 }
 
 struct SimSinkHarness {
-    slot_id: u32,
-    telemetry_slot: usize,
+    slot_id: u64,
+    telemetry: SinkTelemetryHandle,
     consumer: rtrb::Consumer<[f32; 2]>,
     dsp: SinkDspProcessor,
     virtual_sink: VirtualRenderSink,
@@ -32,8 +32,7 @@ struct SimSinkHarness {
 impl SimSinkHarness {
     #[allow(clippy::too_many_arguments)]
     fn create(
-        slot_id: u32,
-        telemetry_slot: usize,
+        slot_id: u64,
         src_rate: u32,
         dst_rate: u32,
         dst_channels: u16,
@@ -43,7 +42,6 @@ impl SimSinkHarness {
         drift_ppm: f64,
         bt_air_latency_ms: f64,
         jitter_mode: JitterMode,
-        telemetry: &SharedTelemetryTable,
         cmd_tx: &mut rtrb::Producer<CaptureControlCmd>,
         pre_fill_silence: bool,
     ) -> Self {
@@ -59,7 +57,6 @@ impl SimSinkHarness {
         };
         Self::create_with_initial_fill(
             slot_id,
-            telemetry_slot,
             src_rate,
             dst_rate,
             dst_channels,
@@ -69,7 +66,6 @@ impl SimSinkHarness {
             drift_ppm,
             bt_air_latency_ms,
             jitter_mode,
-            telemetry,
             cmd_tx,
             pre_fill_frames,
         )
@@ -77,8 +73,7 @@ impl SimSinkHarness {
 
     #[allow(clippy::too_many_arguments)]
     fn create_with_initial_fill(
-        slot_id: u32,
-        telemetry_slot: usize,
+        slot_id: u64,
         src_rate: u32,
         dst_rate: u32,
         dst_channels: u16,
@@ -88,7 +83,6 @@ impl SimSinkHarness {
         drift_ppm: f64,
         bt_air_latency_ms: f64,
         jitter_mode: JitterMode,
-        telemetry: &SharedTelemetryTable,
         cmd_tx: &mut rtrb::Producer<CaptureControlCmd>,
         pre_fill_frames: usize,
     ) -> Self {
@@ -110,17 +104,18 @@ impl SimSinkHarness {
             }
         }
 
-        telemetry.slots[telemetry_slot].reset_metrics();
-        telemetry.slots[telemetry_slot].set_state(SinkRuntimeState::ActiveStreaming);
-        telemetry.slots[telemetry_slot].store_params(100, false, delay_ms);
-        telemetry.slots[telemetry_slot].store_target_fill_frames(target_frames as u32);
+        let telemetry = SinkTelemetryHandle::new_inactive();
+        telemetry.reset_metrics();
+        telemetry.set_state(SinkRuntimeState::ActiveStreaming);
+        telemetry.store_params(100, false, delay_ms);
+        telemetry.store_target_fill_frames(target_frames as u32);
 
         cmd_tx
-            .push(CaptureControlCmd::AddSink(SinkSlotProducer {
+            .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
                 slot_id,
-                telemetry_slot,
-                producer: prod,
-            }))
+                telemetry.clone(),
+                prod,
+            )))
             .unwrap();
 
         let dsp = SinkDspProcessor::new(src_rate, dst_rate, target_frames);
@@ -134,7 +129,7 @@ impl SimSinkHarness {
 
         Self {
             slot_id,
-            telemetry_slot,
+            telemetry,
             consumer: cons,
             dsp,
             virtual_sink,
@@ -158,9 +153,34 @@ impl SimSinkHarness {
             frames,
             ch,
             slice,
-            &telemetry.slots[self.telemetry_slot],
+            &self.telemetry,
             &telemetry.master,
         );
+        self.virtual_sink.consume_frames(slice, silent)
+    }
+
+    fn tick_zero_alloc(
+        &mut self,
+        dt_sec: f64,
+        telemetry: &SharedTelemetryTable,
+    ) -> Result<(), SinkFault> {
+        let frames = self.virtual_sink.next_consume_frames(dt_sec);
+        if frames == 0 {
+            return Ok(());
+        }
+        let ch = usize::from(self.virtual_sink.channels());
+        let needed_len = frames * ch;
+        if self.scratch.len() < needed_len {
+            self.scratch.resize(needed_len, 0.0);
+        }
+        let slice = &mut self.scratch[..needed_len];
+        let dsp = &mut self.dsp;
+        let consumer = &mut self.consumer;
+        let sink_telem = &self.telemetry;
+        let master = &telemetry.master;
+        let silent = assert_zero_allocs("SinkDspProcessor::process_render_quantum", || {
+            dsp.process_render_quantum(consumer, frames, ch, slice, sink_telem, master)
+        });
         self.virtual_sink.consume_frames(slice, silent)
     }
 }
@@ -170,13 +190,12 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
     let src_rate = 48_000u32;
     let telemetry = SharedTelemetryTable::new(src_rate);
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(64);
-    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
 
     let mut sinks = vec![
         SimSinkHarness::create(
             1,
-            0,
             src_rate,
             48_000,
             2,
@@ -186,13 +205,11 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         SimSinkHarness::create(
             2,
-            1,
             src_rate,
             44_100,
             2,
@@ -202,13 +219,11 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         SimSinkHarness::create(
             3,
-            2,
             src_rate,
             96_000,
             2,
@@ -218,13 +233,11 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         SimSinkHarness::create(
             4,
-            3,
             src_rate,
             16_000,
             1,
@@ -234,7 +247,6 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
@@ -247,14 +259,14 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
     // 60 s of virtual audio = 6000 quanta
     for _ in 0..6_000 {
         let (n, silent) = gen.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
         for sink in &mut sinks {
             sink.tick(dt_sec, &telemetry).unwrap();
         }
     }
 
     for (idx, sink) in sinks.iter().enumerate() {
-        let snap = telemetry.slots[sink.telemetry_slot].load_snapshot();
+        let snap = sink.telemetry.load_snapshot();
         assert_eq!(snap.underruns, 0, "sink {idx} underruns={}", snap.underruns);
         assert_eq!(snap.overruns, 0, "sink {idx} overruns={}", snap.overruns);
         assert_strictly_finite_bounded(&sink.virtual_sink.rendered, &format!("SIM-01 sink {idx}"));
@@ -278,7 +290,6 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
     let mut fanout2 = CaptureFanOut::new(cmd_rx2, retired_tx2, src_rate);
     let mut hfp_sink = SimSinkHarness::create(
         10,
-        0,
         src_rate,
         16_000,
         1,
@@ -288,7 +299,6 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry2,
         &mut cmd_tx2,
         true,
     );
@@ -297,12 +307,7 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
     let mut asym_gen = SineGenerator::new_stereo(src_rate, 1000.0, 0.8, 0.0);
     for _ in 0..200 {
         let (n, silent) = asym_gen.next_quantum(&mut cap_buf);
-        fanout2.process_capture_quantum(
-            &cap_buf[..n],
-            silent,
-            &telemetry2.master,
-            &telemetry2.slots,
-        );
+        fanout2.process_capture_quantum(&cap_buf[..n], silent, &telemetry2.master);
         hfp_sink.tick(dt_sec, &telemetry2).unwrap();
     }
     let tail = &hfp_sink.virtual_sink.rendered[hfp_sink.virtual_sink.rendered.len() / 2..];
@@ -316,7 +321,6 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
     // Feed 20 Hz - 20 kHz log chirp to HFP (Nyquist = 8 kHz) and verify finite bounded anti-aliased output
     let mut hfp_chirp_sink = SimSinkHarness::create(
         11,
-        1,
         src_rate,
         16_000,
         1,
@@ -326,19 +330,13 @@ fn sim_01_mixed_rates_and_profiles_thd_n_and_hfp_downmix() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry2,
         &mut cmd_tx2,
         true,
     );
     let mut chirp = LogChirpGenerator::new(src_rate, 20.0, 20_000.0, 2.5, 0.5);
     for _ in 0..250 {
         let (n, silent) = chirp.next_quantum(&mut cap_buf);
-        fanout2.process_capture_quantum(
-            &cap_buf[..n],
-            silent,
-            &telemetry2.master,
-            &telemetry2.slots,
-        );
+        fanout2.process_capture_quantum(&cap_buf[..n], silent, &telemetry2.master);
         hfp_chirp_sink.tick(dt_sec, &telemetry2).unwrap();
     }
     assert_strictly_finite_bounded(&hfp_chirp_sink.virtual_sink.rendered, "SIM-01 HFP chirp");
@@ -358,7 +356,7 @@ fn run_sim_02_drift_case(initial_fill_frames: usize) {
     let src_rate = 48_000u32;
     let telemetry = SharedTelemetryTable::new(src_rate);
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(64);
-    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
 
     let drifts = [350.0_f64, -350.0_f64, 0.0_f64];
@@ -367,8 +365,7 @@ fn run_sim_02_drift_case(initial_fill_frames: usize) {
         .enumerate()
         .map(|(i, &ppm)| {
             SimSinkHarness::create_with_initial_fill(
-                (i + 1) as u32,
-                i,
+                (i + 1) as u64,
                 src_rate,
                 48_000,
                 2,
@@ -378,7 +375,6 @@ fn run_sim_02_drift_case(initial_fill_frames: usize) {
                 ppm,
                 0.0,
                 JitterMode::Steady,
-                &telemetry,
                 &mut cmd_tx,
                 initial_fill_frames,
             )
@@ -398,7 +394,7 @@ fn run_sim_02_drift_case(initial_fill_frames: usize) {
     let target_pct = (target_frames as f64) * 100.0 / (ring_cap as f64);
 
     // Drain AddSink commands on capture fan-out before starting the 300 s virtual clock.
-    fanout.process_capture_quantum(&[], false, &telemetry.master, &telemetry.slots);
+    fanout.process_capture_quantum(&[], false, &telemetry.master);
 
     // 300 s of virtual audio = 30,000 quanta of 10 ms
     // Render ticks first from `initial_fill_frames` so `DriftPiController` observes the initial
@@ -408,7 +404,7 @@ fn run_sim_02_drift_case(initial_fill_frames: usize) {
             sink.tick(dt_sec, &telemetry).unwrap();
         }
         let (n, silent) = gen.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
 
         // After 200 s convergence window, buffer fill must stay within +/- 5% of target
         if step >= 20_000 {
@@ -426,7 +422,7 @@ fn run_sim_02_drift_case(initial_fill_frames: usize) {
     }
 
     for (i, sink) in sinks.iter().enumerate() {
-        let snap = telemetry.slots[sink.telemetry_slot].load_snapshot();
+        let snap = sink.telemetry.load_snapshot();
         assert_eq!(
             snap.underruns, 0,
             "SIM-02 (init={initial_fill_frames}) sink {i} underruns={}",
@@ -464,7 +460,7 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
     let src_rate = 48_000u32;
     let telemetry = SharedTelemetryTable::new(src_rate);
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(64);
-    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
 
     // 2 BT sinks (target_fill = 140 ms + simulated 70 ms BT air latency = 210 ms)
@@ -472,7 +468,6 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
     let mut sinks = vec![
         SimSinkHarness::create(
             1,
-            0,
             src_rate,
             48_000,
             2,
@@ -485,13 +480,11 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
                 max_stall_quanta: 6, // 0..60 ms bursts
                 seed: 0x000D_EADB_EEF1,
             },
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         SimSinkHarness::create(
             2,
-            1,
             src_rate,
             44_100,
             2,
@@ -504,13 +497,11 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
                 max_stall_quanta: 6, // 0..60 ms bursts
                 seed: 0x000C_AFEB_ABE2,
             },
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         SimSinkHarness::create(
             3,
-            2,
             src_rate,
             48_000,
             2,
@@ -520,7 +511,6 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
@@ -533,7 +523,7 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
 
     for _ in 0..150 {
         let (n, silent) = impulse_gen.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
         for sink in &mut sinks {
             sink.tick(dt_sec, &telemetry).unwrap();
         }
@@ -570,14 +560,14 @@ fn sim_03_concurrent_bt_jitter_and_wired_impulse_alignment() {
     let mut tone_gen = MultiToneGenerator::new(src_rate, vec![(440.0, 0.25), (5_000.0, 0.2)]);
     for _ in 0..12_000 {
         let (n, silent) = tone_gen.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
         for sink in &mut sinks {
             sink.tick(dt_sec, &telemetry).unwrap();
         }
     }
 
     for (i, sink) in sinks.iter().enumerate() {
-        let snap = telemetry.slots[sink.telemetry_slot].load_snapshot();
+        let snap = sink.telemetry.load_snapshot();
         assert_eq!(
             snap.underruns, 0,
             "SIM-03 sink {i} underruns={}",
@@ -599,12 +589,11 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
     let src_rate = 48_000u32;
     let telemetry = SharedTelemetryTable::new(src_rate);
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(64);
-    let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
 
     let mut sink1 = SimSinkHarness::create(
         1,
-        0,
         src_rate,
         48_000,
         2,
@@ -614,13 +603,11 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry,
         &mut cmd_tx,
         true,
     );
     let mut sink2 = Some(SimSinkHarness::create(
         2,
-        1,
         src_rate,
         44_100,
         2,
@@ -630,7 +617,6 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry,
         &mut cmd_tx,
         true,
     ));
@@ -644,7 +630,6 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
     }
     let mut sink3 = SimSinkHarness::create(
         3,
-        2,
         src_rate,
         96_000,
         2,
@@ -654,7 +639,6 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry,
         &mut cmd_tx,
         true,
     );
@@ -670,7 +654,7 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
     // 30 s = 3000 quanta
     for step in 0..3_000 {
         let (n, silent) = chirp.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
 
         // Drain retired producers on control thread
         while let Ok(retired) = retired_rx.pop() {
@@ -685,13 +669,15 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
                 Ok(()) => {}
                 Err(SinkFault::DeviceInvalidated { hresult }) => {
                     sink2_disconnected_at = Some(step);
-                    telemetry.slots[1].set_state(SinkRuntimeState::DeviceError { hresult });
+                    s2.telemetry
+                        .set_state(SinkRuntimeState::DeviceError { hresult });
                     cmd_tx
                         .push(CaptureControlCmd::RetireSink {
                             slot_id: s2.slot_id,
                         })
                         .unwrap();
-                    telemetry.slots[1].set_state(SinkRuntimeState::Reconnecting { attempt: 1 });
+                    s2.telemetry
+                        .set_state(SinkRuntimeState::Reconnecting { attempt: 1 });
                     sink2 = None;
                 }
                 Err(other) => panic!("unexpected fault: {other}"),
@@ -702,7 +688,6 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
         if step == 1_500 && sink2.is_none() {
             let new_s2 = SimSinkHarness::create(
                 2,
-                1,
                 src_rate,
                 44_100,
                 2,
@@ -712,7 +697,6 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
                 0.0,
                 0.0,
                 JitterMode::Steady,
-                &telemetry,
                 &mut cmd_tx,
                 true,
             );
@@ -734,7 +718,7 @@ fn sim_04_hotplug_device_invalidated_fault_isolation() {
     // Healthy peer sinks (#1 and #3) must have ZERO underruns, ZERO overruns, and ZERO discontinuities
     for (name, sink) in [("sink1", &sink1), ("sink3", &sink3)] {
         assert!(sink.virtual_sink.total_frames_consumed() > 0);
-        let snap = telemetry.slots[sink.telemetry_slot].load_snapshot();
+        let snap = sink.telemetry.load_snapshot();
         assert_eq!(snap.underruns, 0, "{name} underruns={}", snap.underruns);
         assert_eq!(snap.overruns, 0, "{name} overruns={}", snap.overruns);
         let ch0 = sink.virtual_sink.channel_samples(0);
@@ -755,14 +739,13 @@ fn sim_05_flagship_4_device_scenario_end_to_end() {
     let src_rate = 48_000u32;
     let telemetry = SharedTelemetryTable::new(src_rate);
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(64);
-    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (retired_tx, _retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
 
     let mut sinks = vec![
         // 1. Built-in speakers (+180 ms delay)
         SimSinkHarness::create(
             1,
-            0,
             src_rate,
             48_000,
             2,
@@ -772,14 +755,12 @@ fn sim_05_flagship_4_device_scenario_end_to_end() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         // 2. External USB/HDMI DAC (96 kHz)
         SimSinkHarness::create(
             2,
-            1,
             src_rate,
             96_000,
             2,
@@ -789,14 +770,12 @@ fn sim_05_flagship_4_device_scenario_end_to_end() {
             0.0,
             0.0,
             JitterMode::Steady,
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         // 3. BT A2DP #1 (44.1 kHz, +150 ppm, jitter)
         SimSinkHarness::create(
             3,
-            2,
             src_rate,
             44_100,
             2,
@@ -809,14 +788,12 @@ fn sim_05_flagship_4_device_scenario_end_to_end() {
                 max_stall_quanta: 4,
                 seed: 101,
             },
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
         // 4. BT A2DP #2 (48 kHz, -180 ppm, jitter bursts up to 60 ms)
         SimSinkHarness::create(
             4,
-            3,
             src_rate,
             48_000,
             2,
@@ -829,7 +806,6 @@ fn sim_05_flagship_4_device_scenario_end_to_end() {
                 max_stall_quanta: 6,
                 seed: 202,
             },
-            &telemetry,
             &mut cmd_tx,
             true,
         ),
@@ -842,14 +818,14 @@ fn sim_05_flagship_4_device_scenario_end_to_end() {
     // 60 s concurrent flagship execution
     for _ in 0..6_000 {
         let (n, silent) = gen.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master, &telemetry.slots);
+        fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
         for sink in &mut sinks {
             sink.tick(dt_sec, &telemetry).unwrap();
         }
     }
 
     for (i, sink) in sinks.iter().enumerate() {
-        let snap = telemetry.slots[sink.telemetry_slot].load_snapshot();
+        let snap = sink.telemetry.load_snapshot();
         assert_eq!(
             snap.underruns, 0,
             "SIM-05 sink {i} underruns={}",
@@ -883,7 +859,6 @@ fn sim_06_mute_ramp_overdrive_and_silent_nan_subnormal_transitions() {
 
     let mut sink = SimSinkHarness::create(
         1,
-        0,
         src_rate,
         48_000,
         2,
@@ -893,13 +868,12 @@ fn sim_06_mute_ramp_overdrive_and_silent_nan_subnormal_transitions() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry,
         &mut cmd_tx,
         true,
     );
 
     // 200% overdrive gain
-    telemetry.slots[0].store_params(200, false, 0);
+    sink.telemetry.store_params(200, false, 0);
 
     let mut fault_gen = FaultStreamGenerator::new(src_rate);
     let mut cap_buf = vec![[0.0_f32; 2]; 480];
@@ -911,22 +885,17 @@ fn sim_06_mute_ramp_overdrive_and_silent_nan_subnormal_transitions() {
     for step in 0..500 {
         // Rapidly toggle mute every 400 ms
         let muted = (step / 40) % 2 == 1;
-        telemetry.slots[0].muted.store(muted, Ordering::Relaxed);
+        sink.telemetry.muted.store(muted, Ordering::Relaxed);
 
         let (n, silent_in) = fault_gen.next_quantum(&mut cap_buf);
-        fanout.process_capture_quantum(
-            &cap_buf[..n],
-            silent_in,
-            &telemetry.master,
-            &telemetry.slots,
-        );
+        fanout.process_capture_quantum(&cap_buf[..n], silent_in, &telemetry.master);
 
         let silent_out = sink.dsp.process_render_quantum(
             &mut sink.consumer,
             480,
             2,
             &mut render_buf,
-            &telemetry.slots[0],
+            &sink.telemetry,
             &telemetry.master,
         );
         if silent_out {
@@ -956,7 +925,6 @@ fn sim_06_mute_ramp_overdrive_and_silent_nan_subnormal_transitions() {
     let mut fanout2 = CaptureFanOut::new(cmd_rx2, retired_tx2, src_rate);
     let mut clean_sink = SimSinkHarness::create(
         2,
-        0,
         src_rate,
         48_000,
         2,
@@ -966,32 +934,26 @@ fn sim_06_mute_ramp_overdrive_and_silent_nan_subnormal_transitions() {
         0.0,
         0.0,
         JitterMode::Steady,
-        &telemetry2,
         &mut cmd_tx2,
         true,
     );
-    telemetry2.slots[0].store_params(200, false, 0);
+    clean_sink.telemetry.store_params(200, false, 0);
     let mut clean_gen = SineGenerator::new(src_rate, 500.0, 0.9);
     let mut rendered_ch0 = Vec::new();
     for step in 0..100 {
         if step == 40 {
-            telemetry2.slots[0].muted.store(true, Ordering::Relaxed);
+            clean_sink.telemetry.muted.store(true, Ordering::Relaxed);
         } else if step == 60 {
-            telemetry2.slots[0].muted.store(false, Ordering::Relaxed);
+            clean_sink.telemetry.muted.store(false, Ordering::Relaxed);
         }
         let (n, silent_in) = clean_gen.next_quantum(&mut cap_buf);
-        fanout2.process_capture_quantum(
-            &cap_buf[..n],
-            silent_in,
-            &telemetry2.master,
-            &telemetry2.slots,
-        );
+        fanout2.process_capture_quantum(&cap_buf[..n], silent_in, &telemetry2.master);
         let _ = clean_sink.dsp.process_render_quantum(
             &mut clean_sink.consumer,
             480,
             2,
             &mut render_buf,
-            &telemetry2.slots[0],
+            &clean_sink.telemetry,
             &telemetry2.master,
         );
         assert_strictly_finite_bounded(&render_buf, "SIM-06 mute ramp");
@@ -1008,11 +970,257 @@ fn sim_06_mute_ramp_overdrive_and_silent_nan_subnormal_transitions() {
 }
 
 #[test]
+fn sim_07_arbitrary_many_sinks_beyond_16_zero_alloc_and_drift() {
+    const INITIAL_SINKS: usize = 24;
+    const RETIRE_COUNT: usize = 4;
+
+    let src_rate = 48_000u32;
+    let telemetry = SharedTelemetryTable::new(src_rate);
+    let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(128);
+    let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(128);
+    let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
+
+    let profiles = [
+        (
+            DeviceTransportKind::BuiltInSpeakers,
+            48_000_u32,
+            2_u16,
+            180_u16,
+            0.0_f64,
+            false,
+        ),
+        (
+            DeviceTransportKind::WiredHeadphones,
+            48_000_u32,
+            2_u16,
+            120_u16,
+            -90.0_f64,
+            false,
+        ),
+        (
+            DeviceTransportKind::UsbAudio,
+            96_000_u32,
+            2_u16,
+            40_u16,
+            120.0_f64,
+            false,
+        ),
+        (
+            DeviceTransportKind::HdmiDisplayPort,
+            44_100_u32,
+            2_u16,
+            0_u16,
+            -180.0_f64,
+            false,
+        ),
+        (
+            DeviceTransportKind::BluetoothA2dp,
+            44_100_u32,
+            2_u16,
+            0_u16,
+            250.0_f64,
+            true,
+        ),
+        (
+            DeviceTransportKind::BluetoothA2dp,
+            48_000_u32,
+            2_u16,
+            0_u16,
+            -350.0_f64,
+            true,
+        ),
+        (
+            DeviceTransportKind::BluetoothHfp,
+            16_000_u32,
+            1_u16,
+            0_u16,
+            350.0_f64,
+            true,
+        ),
+        (
+            DeviceTransportKind::UsbAudio,
+            44_100_u32,
+            2_u16,
+            60_u16,
+            0.0_f64,
+            false,
+        ),
+    ];
+
+    let mut next_slot_id = 1_u64;
+    let mut sinks: Vec<SimSinkHarness> = Vec::with_capacity(INITIAL_SINKS);
+    for i in 0..INITIAL_SINKS {
+        let (transport, dst_rate, dst_ch, delay_ms, drift_ppm, bursty) =
+            profiles[i % profiles.len()];
+        let jitter = if bursty {
+            JitterMode::BurstyBt {
+                max_stall_quanta: 5,
+                seed: 0x000A_0001_u64 + (i as u64) * 97,
+            }
+        } else {
+            JitterMode::Steady
+        };
+        let slot_id = next_slot_id;
+        next_slot_id += 1;
+        sinks.push(SimSinkHarness::create(
+            slot_id,
+            src_rate,
+            dst_rate,
+            dst_ch,
+            transport,
+            true,
+            delay_ms,
+            drift_ppm,
+            if transport.is_bluetooth() { 70.0 } else { 0.0 },
+            jitter,
+            &mut cmd_tx,
+            true,
+        ));
+    }
+
+    let mut gen = SineGenerator::new(src_rate, 1000.0, 0.45);
+    let mut cap_buf = vec![[0.0_f32; 2]; 480];
+    let dt_sec = 0.01_f64;
+
+    let mut retired_harnesses: Vec<SimSinkHarness> = Vec::new();
+    let mut reclaimed_ids: Vec<u64> = Vec::new();
+
+    // 30 s virtual audio (3000 x 10 ms quanta):
+    // - step 500 (t=5s): retire 4 sinks (slots 1..=4)
+    // - step 1000 (t=10s): add 4 new sinks (slots 25..=28, covering all 4 sample rates + BT jitter)
+    for step in 0..3_000 {
+        if step == 500 {
+            for sink in sinks.drain(..RETIRE_COUNT) {
+                cmd_tx
+                    .push(CaptureControlCmd::RetireSink {
+                        slot_id: sink.slot_id,
+                    })
+                    .unwrap();
+                retired_harnesses.push(sink);
+            }
+        } else if step == 1_000 {
+            let added_profiles = [
+                (
+                    DeviceTransportKind::UsbAudio,
+                    96_000_u32,
+                    2_u16,
+                    20_u16,
+                    180.0_f64,
+                    false,
+                ),
+                (
+                    DeviceTransportKind::BluetoothA2dp,
+                    44_100_u32,
+                    2_u16,
+                    0_u16,
+                    -240.0_f64,
+                    true,
+                ),
+                (
+                    DeviceTransportKind::BluetoothHfp,
+                    16_000_u32,
+                    1_u16,
+                    0_u16,
+                    150.0_f64,
+                    true,
+                ),
+                (
+                    DeviceTransportKind::BuiltInSpeakers,
+                    48_000_u32,
+                    2_u16,
+                    90_u16,
+                    -120.0_f64,
+                    false,
+                ),
+            ];
+            for (idx, &(transport, dst_rate, dst_ch, delay_ms, drift_ppm, bursty)) in
+                added_profiles.iter().enumerate()
+            {
+                let jitter = if bursty {
+                    JitterMode::BurstyBt {
+                        max_stall_quanta: 5,
+                        seed: 0x000B_0001_u64 + (idx as u64) * 131,
+                    }
+                } else {
+                    JitterMode::Steady
+                };
+                let slot_id = next_slot_id;
+                next_slot_id += 1;
+                sinks.push(SimSinkHarness::create(
+                    slot_id,
+                    src_rate,
+                    dst_rate,
+                    dst_ch,
+                    transport,
+                    true,
+                    delay_ms,
+                    drift_ppm,
+                    if transport.is_bluetooth() { 70.0 } else { 0.0 },
+                    jitter,
+                    &mut cmd_tx,
+                    true,
+                ));
+            }
+        }
+
+        let (n, silent) = gen.next_quantum(&mut cap_buf);
+        assert_zero_allocs("sim_07 CaptureFanOut::process_capture_quantum", || {
+            fanout.process_capture_quantum(&cap_buf[..n], silent, &telemetry.master);
+        });
+
+        // Reclaim retired SinkSlotProducers strictly off-thread.
+        while let Ok(retired) = retired_rx.pop() {
+            reclaimed_ids.push(retired.slot_id());
+            drop(retired);
+        }
+
+        for sink in &mut sinks {
+            sink.tick_zero_alloc(dt_sec, &telemetry).unwrap();
+        }
+    }
+
+    assert_eq!(reclaimed_ids, vec![1, 2, 3, 4]);
+    assert_eq!(sinks.len(), INITIAL_SINKS);
+    assert_eq!(fanout.active_count(), INITIAL_SINKS);
+
+    for (idx, sink) in retired_harnesses.iter().chain(sinks.iter()).enumerate() {
+        let snap = sink.telemetry.load_snapshot();
+        assert_eq!(
+            snap.underruns, 0,
+            "SIM-07 sink {idx} (slot_id={}) underruns={}",
+            sink.slot_id, snap.underruns
+        );
+        assert_eq!(
+            snap.overruns, 0,
+            "SIM-07 sink {idx} (slot_id={}) overruns={}",
+            sink.slot_id, snap.overruns
+        );
+        assert_strictly_finite_bounded(
+            &sink.virtual_sink.rendered,
+            &format!("SIM-07 sink {idx} (slot_id={})", sink.slot_id),
+        );
+
+        let ch0 = sink.virtual_sink.channel_samples(0);
+        let thd_n = hann_fft_thd_n_db(&ch0, sink.virtual_sink.sample_rate(), 1000.0, 16_384);
+        assert!(
+            thd_n < -70.0,
+            "SIM-07 sink {idx} (slot_id={}, {} Hz, {} ch) THD+N = {thd_n:.2} dB (expected < -70 dB)",
+            sink.slot_id,
+            sink.virtual_sink.sample_rate(),
+            sink.virtual_sink.channels()
+        );
+    }
+
+    let drained = fanout.drain_for_shutdown();
+    assert_eq!(drained.len(), INITIAL_SINKS);
+}
+
+#[test]
 fn zero_alloc_hot_path_audit() {
     let src_rate = 48_000u32;
     let telemetry = SharedTelemetryTable::new(src_rate);
     let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::<CaptureControlCmd>::new(32);
-    let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(MAX_SINKS * 2);
+    let (retired_tx, mut retired_rx) = rtrb::RingBuffer::<SinkSlotProducer>::new(32);
     let mut fanout = CaptureFanOut::new(cmd_rx, retired_tx, src_rate);
 
     let (mut prod1, mut cons1) = rtrb::RingBuffer::<[f32; 2]>::new(16_384);
@@ -1021,23 +1229,23 @@ fn zero_alloc_hot_path_audit() {
     }
     let (prod2, _cons2) = rtrb::RingBuffer::<[f32; 2]>::new(512);
 
-    telemetry.slots[0].set_state(SinkRuntimeState::ActiveStreaming);
-    telemetry.slots[0].store_params(150, false, 20);
-    telemetry.slots[0].store_target_fill_frames(1440);
+    let telem1 = SinkTelemetryHandle::new_inactive();
+    let telem2 = SinkTelemetryHandle::new_inactive();
+    telem1.set_state(SinkRuntimeState::ActiveStreaming);
+    telem1.store_params(150, false, 20);
+    telem1.store_target_fill_frames(1440);
 
     cmd_tx
-        .push(CaptureControlCmd::AddSink(SinkSlotProducer {
-            slot_id: 1,
-            telemetry_slot: 0,
-            producer: prod1,
-        }))
+        .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
+            1,
+            telem1.clone(),
+            prod1,
+        )))
         .unwrap();
     cmd_tx
-        .push(CaptureControlCmd::AddSink(SinkSlotProducer {
-            slot_id: 2,
-            telemetry_slot: 1,
-            producer: prod2,
-        }))
+        .push(CaptureControlCmd::AddSink(SinkSlotProducer::new(
+            2, telem2, prod2,
+        )))
         .unwrap();
 
     let mut dsp = SinkDspProcessor::new(src_rate, 44_100, 1440);
@@ -1055,33 +1263,28 @@ fn zero_alloc_hot_path_audit() {
             } else if i == 15 {
                 let _ = cmd_tx.push(CaptureControlCmd::UpdateSourceSampleRate(48_000));
             }
-            fanout.process_capture_quantum(
-                &cap_buf,
-                i % 4 == 3,
-                &telemetry.master,
-                &telemetry.slots,
-            );
+            fanout.process_capture_quantum(&cap_buf, i % 4 == 3, &telemetry.master);
         }
     });
 
     // Reclaim retired slot off-thread
-    assert_eq!(retired_rx.pop().unwrap().slot_id, 2);
+    assert_eq!(retired_rx.pop().unwrap().slot_id(), 2);
 
     // Audit SinkDspProcessor::process_render_quantum across steady resampling, mute toggle,
     // delay slew, 200% overdrive, > CHUNK_FRAMES (1024 frames), and underrun/starvation.
     assert_zero_allocs("SinkDspProcessor::process_render_quantum", || {
         for i in 0..40 {
             if i == 10 {
-                telemetry.slots[0].store_params(200, true, 40);
+                telem1.store_params(200, true, 40);
             } else if i == 20 {
-                telemetry.slots[0].store_params(200, false, 0);
+                telem1.store_params(200, false, 0);
             }
             let _ = dsp.process_render_quantum(
                 &mut cons1,
                 1024,
                 2,
                 &mut out_buf,
-                &telemetry.slots[0],
+                &telem1,
                 &telemetry.master,
             );
         }

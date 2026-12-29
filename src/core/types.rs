@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
-pub const MAX_SINKS: usize = 16;
 pub const MAX_DELAY_MS: u16 = 500;
 pub const MAX_VOLUME_PERCENT: u16 = 200;
 pub const MIN_DB_X10: i16 = -900;
@@ -185,7 +187,7 @@ pub struct DeviceDescriptor {
     pub is_default_render: bool,
     pub is_online: bool,
     pub blocked_by_feedback_guard: bool,
-    pub telemetry_slot: Option<usize>,
+    pub telemetry: Option<SinkTelemetryHandle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,7 +225,7 @@ pub enum EngineEvent {
     SinkStateChanged {
         endpoint_id: EndpointId,
         state: SinkRuntimeState,
-        telemetry_slot: Option<usize>,
+        telemetry: Option<SinkTelemetryHandle>,
     },
     CaptureHealthChanged(CaptureModeStatus),
 }
@@ -380,15 +382,58 @@ impl Default for AtomicMasterTelemetry {
     }
 }
 
+#[derive(Clone)]
+pub struct SinkTelemetryHandle(Arc<AtomicSinkTelemetry>);
+
+impl SinkTelemetryHandle {
+    pub fn new_inactive() -> Self {
+        Self(Arc::new(AtomicSinkTelemetry::new_inactive()))
+    }
+
+    pub fn from_arc(inner: Arc<AtomicSinkTelemetry>) -> Self {
+        Self(inner)
+    }
+
+    #[inline]
+    pub fn as_arc(&self) -> &Arc<AtomicSinkTelemetry> {
+        &self.0
+    }
+}
+
+impl Deref for SinkTelemetryHandle {
+    type Target = AtomicSinkTelemetry;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for SinkTelemetryHandle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SinkTelemetryHandle {}
+
+impl fmt::Debug for SinkTelemetryHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SinkTelemetryHandle")
+            .field("ptr", &Arc::as_ptr(&self.0))
+            .field("state", &self.0.state())
+            .finish()
+    }
+}
+
 pub struct SharedTelemetryTable {
-    pub slots: [AtomicSinkTelemetry; MAX_SINKS],
     pub master: AtomicMasterTelemetry,
 }
 
 impl SharedTelemetryTable {
     pub fn new(src_sample_rate_hz: u32) -> Self {
         Self {
-            slots: std::array::from_fn(|_| AtomicSinkTelemetry::new_inactive()),
             master: AtomicMasterTelemetry::new(src_sample_rate_hz),
         }
     }

@@ -5,8 +5,10 @@ use crate::audio_engine::com::{
 use crate::audio_engine::discovery::{create_device_enumerator, get_device_by_id};
 use crate::core::dsp::sanitize_sample;
 use crate::core::pipeline::SinkDspProcessor;
-use crate::core::types::{DeviceTransportKind, SharedTelemetryTable, SinkRuntimeState};
-use std::sync::mpsc::SyncSender;
+use crate::core::types::{
+    DeviceTransportKind, SharedTelemetryTable, SinkRuntimeState, SinkTelemetryHandle,
+};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use windows::core::{Error as WinError, HRESULT};
@@ -23,9 +25,9 @@ const RENDER_WAIT_TIMEOUT_MS: u32 = 200;
 
 #[derive(Debug, Clone)]
 pub struct RenderExitReport {
-    pub slot_id: u32,
+    pub slot_id: u64,
     pub endpoint_id: String,
-    pub telemetry_slot: usize,
+    pub sink_telemetry: SinkTelemetryHandle,
     pub reason: RenderExitReason,
 }
 
@@ -55,8 +57,8 @@ impl RenderThreadHandle {
 }
 
 pub struct RenderThreadLaunch {
-    pub slot_id: u32,
-    pub telemetry_slot: usize,
+    pub slot_id: u64,
+    pub sink_telemetry: SinkTelemetryHandle,
     pub endpoint_id: String,
     pub transport: DeviceTransportKind,
     pub src_sample_rate_hz: u32,
@@ -64,14 +66,14 @@ pub struct RenderThreadLaunch {
     pub initially_muted: bool,
     pub consumer: rtrb::Consumer<[f32; 2]>,
     pub telemetry: Arc<SharedTelemetryTable>,
-    pub exit_tx: SyncSender<RenderExitReport>,
+    pub exit_tx: Sender<RenderExitReport>,
     pub control_wake_event: Arc<WinEvent>,
 }
 
 pub fn spawn_render_thread(launch: RenderThreadLaunch) -> Result<RenderThreadHandle, WinError> {
     let stop_event = Arc::new(WinEvent::new(true, false)?);
     let stop_clone = Arc::clone(&stop_event);
-    let thread_name = format!("multi-audio-sink-{}", launch.telemetry_slot);
+    let thread_name = format!("multi-audio-sink-{}", launch.slot_id);
 
     let join_handle = thread::Builder::new()
         .name(thread_name)
@@ -233,12 +235,9 @@ fn render_thread_main(mut launch: RenderThreadLaunch, stop_event: Arc<WinEvent>)
         } else {
             SinkRuntimeState::ActiveStreaming
         };
-        if let Some(telem) = launch.telemetry.slots.get(launch.telemetry_slot) {
-            telem.set_state(active_state);
-        }
+        launch.sink_telemetry.set_state(active_state);
 
         let handles = [audio_event.raw(), stop_event.raw()];
-        let sink_telem = &launch.telemetry.slots[launch.telemetry_slot];
         let master_telem = &launch.telemetry.master;
 
         // Real-time render loop: zero allocations, zero locks, zero panics.
@@ -295,7 +294,7 @@ fn render_thread_main(mut launch: RenderThreadLaunch, stop_event: Arc<WinEvent>)
                 frames_to_write,
                 dst_channels,
                 &mut f32_scratch[..sample_count],
-                sink_telem,
+                &launch.sink_telemetry,
                 master_telem,
             );
 
@@ -331,7 +330,7 @@ fn render_thread_main(mut launch: RenderThreadLaunch, stop_event: Arc<WinEvent>)
     let _ = launch.exit_tx.send(RenderExitReport {
         slot_id: launch.slot_id,
         endpoint_id: launch.endpoint_id,
-        telemetry_slot: launch.telemetry_slot,
+        sink_telemetry: launch.sink_telemetry,
         reason: exit_reason,
     });
     launch.control_wake_event.set();

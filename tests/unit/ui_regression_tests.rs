@@ -1,16 +1,18 @@
 use multi_audio::app::startup::format_startup_command;
 use multi_audio::core::types::{
     AppConfig, AppSettings, CaptureModeStatus, DeviceDescriptor, DeviceTransportKind,
-    RoutingProfile, SharedTelemetryTable, SinkConfig, SinkRuntimeState,
+    RoutingProfile, SharedTelemetryTable, SinkConfig, SinkRuntimeState, SinkTelemetryHandle,
 };
 use multi_audio::ui::accessibility::{create_root_provider, UiaShared};
-use multi_audio::ui::controls::{DeviceCardVisualState, UiState};
+use multi_audio::ui::controls::{ControlId, DeviceCardVisualState, UiState};
 use multi_audio::ui::renderer::{devices_header_rects, status_strip_rects};
 use multi_audio::ui::theme::{ThemeKind, ThemePalette};
 use multi_audio::ui::tray::TrayMenuModel;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -26,7 +28,7 @@ fn make_device(
     friendly_name: &str,
     transport: DeviceTransportKind,
     is_online: bool,
-    telemetry_slot: Option<usize>,
+    telemetry: Option<SinkTelemetryHandle>,
 ) -> DeviceDescriptor {
     DeviceDescriptor {
         endpoint_id: endpoint_id.to_string(),
@@ -37,7 +39,7 @@ fn make_device(
         is_default_render: false,
         is_online,
         blocked_by_feedback_guard: false,
-        telemetry_slot,
+        telemetry,
     }
 }
 
@@ -111,6 +113,7 @@ fn tray_menu_model_releases_ui_state_borrow_before_telemetry_sync_and_tracks_end
         ],
     };
 
+    let spk_telemetry = SinkTelemetryHandle::new_inactive();
     let state = Rc::new(RefCell::new(UiState::new(cfg)));
     state.borrow_mut().apply_devices_snapshot(
         CaptureModeStatus::ProcessLoopbackActive { excluded_pid: 4242 },
@@ -121,7 +124,7 @@ fn tray_menu_model_releases_ui_state_borrow_before_telemetry_sync_and_tracks_end
                 "Built-in Speakers",
                 DeviceTransportKind::BuiltInSpeakers,
                 true,
-                Some(0),
+                Some(spk_telemetry.clone()),
             ),
             make_device(
                 ep_bt,
@@ -144,7 +147,7 @@ fn tray_menu_model_releases_ui_state_borrow_before_telemetry_sync_and_tracks_end
         "UiState remained borrowed after TrayMenuModel::from_state"
     );
     let telemetry = SharedTelemetryTable::new(48_000);
-    telemetry.slots[0].set_state(SinkRuntimeState::ActiveStreaming);
+    spk_telemetry.set_state(SinkRuntimeState::ActiveStreaming);
     state.borrow_mut().sync_from_telemetry(&telemetry);
 
     assert!(!model.master_muted);
@@ -173,7 +176,7 @@ fn uia_root_and_child_providers_expose_use_com_threading_option() {
             "USB DAC",
             DeviceTransportKind::UsbAudio,
             true,
-            Some(0),
+            Some(SinkTelemetryHandle::new_inactive()),
         )],
     );
 
@@ -267,8 +270,10 @@ fn ui_state_case_insensitive_match_reconnect_remove_offline_and_slot_exhaustion(
 
     let mut state = UiState::new(cfg);
 
+    let desk_telemetry = SinkTelemetryHandle::new_inactive();
+
     // 1. Mixed-case live endpoint matches saved SinkConfig and renders 1 card (no duplicate).
-    //    `offline_id` is absent -> OfflineSaved; `exhausted_id` is online but has telemetry_slot: None.
+    //    `offline_id` is absent -> OfflineSaved; `exhausted_id` is online but has telemetry: None.
     state.apply_devices_snapshot(
         CaptureModeStatus::ProcessLoopbackActive { excluded_pid: 100 },
         false,
@@ -278,7 +283,7 @@ fn ui_state_case_insensitive_match_reconnect_remove_offline_and_slot_exhaustion(
                 "Desk Speakers",
                 DeviceTransportKind::BuiltInSpeakers,
                 true,
-                Some(0),
+                Some(desk_telemetry.clone()),
             ),
             make_device(
                 exhausted_id,
@@ -290,7 +295,7 @@ fn ui_state_case_insensitive_match_reconnect_remove_offline_and_slot_exhaustion(
         ],
     );
 
-    // Expect 3 rows total: Desk Speakers (live, matched case-insensitively), Extra Monitor HDMI (live, no slot), Travel BT (offline).
+    // Expect 3 rows total: Desk Speakers (live, matched case-insensitively), Extra Monitor HDMI (live, no telemetry handle), Travel BT (offline).
     assert_eq!(state.rows.len(), 3);
     let desk_matches: Vec<_> = state
         .rows
@@ -302,13 +307,13 @@ fn ui_state_case_insensitive_match_reconnect_remove_offline_and_slot_exhaustion(
     assert_eq!(desk_matches[0].volume_percent, 125);
     assert_eq!(desk_matches[0].delay_ms, 40);
 
-    // 2. Slot exhaustion / error (enabled == true, is_online == true, telemetry_slot == None)
+    // 2. Missing telemetry handle / error (enabled == true, is_online == true, telemetry == None)
     //    must NOT inflate active_streaming_count().
-    assert_eq!(state.rows[0].telemetry_slot, Some(0));
+    assert_eq!(state.rows[0].telemetry.as_ref(), Some(&desk_telemetry));
     assert_eq!(state.rows[1].endpoint_id, exhausted_id);
     assert!(state.rows[1].enabled);
     assert!(state.rows[1].is_online);
-    assert_eq!(state.rows[1].telemetry_slot, None);
+    assert_eq!(state.rows[1].telemetry, None);
     assert_eq!(state.active_streaming_count(), 1);
 
     state.apply_sink_state_changed(
@@ -371,7 +376,8 @@ fn ui_state_case_insensitive_match_reconnect_remove_offline_and_slot_exhaustion(
         DeviceCardVisualState::OfflineSaved
     );
 
-    // Device comes back online with enabled == true and telemetry_slot == Some(1)
+    // Device comes back online with enabled == true and an active SinkTelemetryHandle
+    let reconnect_telemetry = SinkTelemetryHandle::new_inactive();
     state.apply_devices_snapshot(
         CaptureModeStatus::ProcessLoopbackActive { excluded_pid: 100 },
         false,
@@ -381,14 +387,14 @@ fn ui_state_case_insensitive_match_reconnect_remove_offline_and_slot_exhaustion(
                 "Desk Speakers",
                 DeviceTransportKind::BuiltInSpeakers,
                 true,
-                Some(0),
+                Some(desk_telemetry),
             ),
             make_device(
                 "{0.0.0.00000000}.{reconnect-bt}",
                 "Reconnecting BT",
                 DeviceTransportKind::BluetoothA2dp,
                 true,
-                Some(1),
+                Some(reconnect_telemetry),
             ),
         ],
     );
@@ -533,4 +539,317 @@ fn renderer_devices_header_rects_preserve_gutter_and_bounds_across_widths() {
             "devices header must have positive widths at width {w}: header={devices_header_rect:?}, notice={status_notice_rect:?}"
         );
     }
+}
+
+#[test]
+fn ui_state_and_tray_support_24_simultaneous_devices_scroll_focus_uia_and_telemetry() {
+    const N: usize = 24;
+    let transports = [
+        DeviceTransportKind::BuiltInSpeakers,
+        DeviceTransportKind::WiredHeadphones,
+        DeviceTransportKind::UsbAudio,
+        DeviceTransportKind::HdmiDisplayPort,
+        DeviceTransportKind::BluetoothA2dp,
+    ];
+
+    let mut sink_configs = Vec::with_capacity(N);
+    let mut handles = Vec::with_capacity(N);
+    let mut devices = Vec::with_capacity(N);
+
+    for i in 0..N {
+        let ep_id = format!("{{0.0.0.0}}.{{DEV-{i:02}}}");
+        let name = format!("Output Device {i:02}");
+        let handle = SinkTelemetryHandle::new_inactive();
+        handle.set_state(SinkRuntimeState::ActiveStreaming);
+        handle
+            .rms_db_x10
+            .store(-180 + (i as i16) * 2, Ordering::Relaxed);
+        handle
+            .peak_db_x10
+            .store(-90 + (i as i16) * 2, Ordering::Relaxed);
+        handle
+            .drift_ppm_x10
+            .store((i as i16 - 12) * 15, Ordering::Relaxed);
+        handle
+            .buffer_fill_pct
+            .store(30 + ((i * 2) % 60) as u8, Ordering::Relaxed);
+
+        sink_configs.push(SinkConfig {
+            endpoint_id: ep_id.clone(),
+            display_name: name.clone(),
+            enabled: true,
+            volume_percent: 100 + (i as u16),
+            muted: false,
+            delay_ms: (i as u16) * 5,
+        });
+        devices.push(make_device(
+            &ep_id,
+            &name,
+            transports[i % transports.len()],
+            true,
+            Some(handle.clone()),
+        ));
+        handles.push(handle);
+    }
+
+    let cfg = AppConfig {
+        schema_version: 1,
+        master_muted: false,
+        active_profile_id: "many24".to_string(),
+        app_settings: AppSettings::default(),
+        profiles: vec![RoutingProfile {
+            id: "many24".to_string(),
+            name: "24 Devices".to_string(),
+            sinks: sink_configs,
+        }],
+    };
+
+    let mut state = UiState::new(cfg);
+    state.apply_devices_snapshot(
+        CaptureModeStatus::ProcessLoopbackActive { excluded_pid: 9001 },
+        false,
+        devices,
+    );
+
+    assert_eq!(state.rows.len(), N);
+    let table = SharedTelemetryTable::new(48_000);
+    state.sync_from_telemetry(&table);
+
+    assert_eq!(state.active_streaming_count(), N);
+    for (i, row) in state.rows.iter().enumerate() {
+        assert_eq!(row.runtime_state, SinkRuntimeState::ActiveStreaming);
+        assert_eq!(row.rms_db_x10, -180 + (i as i16) * 2);
+        assert_eq!(row.peak_db_x10, -90 + (i as i16) * 2);
+        assert_eq!(row.drift_ppm_x10, (i as i16 - 12) * 15);
+        assert_eq!(row.buffer_fill_pct, 30 + ((i * 2) % 60) as u8);
+    }
+
+    // Scrolling & scrollbar thumb checks
+    assert!(
+        state.max_scroll_dip > 0.0,
+        "expected positive max_scroll_dip for {N} devices"
+    );
+    let thumb = state
+        .scrollbar_thumb
+        .expect("scrollbar_thumb should be present for 24 devices");
+    assert!(
+        thumb.height() >= 28.0,
+        "scrollbar_thumb height {:.2} < 28.0 DIP",
+        thumb.height()
+    );
+
+    // At scroll=0, row 23 is off-viewport and must not be hit-tested.
+    let offscreen_ctrl = state
+        .control_by_id(ControlId::DeviceEnable(N - 1))
+        .expect("DeviceEnable(23) control must exist")
+        .rect;
+    assert_eq!(
+        state.hit_test_control(
+            (offscreen_ctrl.left + offscreen_ctrl.right) * 0.5,
+            (offscreen_ctrl.top + offscreen_ctrl.bottom) * 0.5,
+        ),
+        None
+    );
+
+    // ensure_control_visible brings row 23 into list_viewport and makes hit-testing work.
+    state.ensure_control_visible(ControlId::DeviceVolume(N - 1));
+    assert!(state.scroll_offset_dip > 0.0);
+    let row23 = &state.rows[N - 1];
+    assert!(
+        row23.card_rect.top >= state.list_viewport.top - 1.0
+            && row23.card_rect.bottom <= state.list_viewport.bottom + 1.0,
+        "row 23 card_rect={:?} not visible in viewport={:?}",
+        row23.card_rect,
+        state.list_viewport
+    );
+    let vol23_rect = state
+        .control_by_id(ControlId::DeviceVolume(N - 1))
+        .unwrap()
+        .rect;
+    assert_eq!(
+        state.hit_test_control(
+            (vol23_rect.left + vol23_rect.right) * 0.5,
+            (vol23_rect.top + vol23_rect.bottom) * 0.5,
+        ),
+        Some(ControlId::DeviceVolume(N - 1))
+    );
+
+    // While scrolled to the bottom, row 0 is above list_viewport and must not be hit-tested.
+    let row0_enable_rect = state
+        .control_by_id(ControlId::DeviceEnable(0))
+        .unwrap()
+        .rect;
+    assert_eq!(
+        state.hit_test_control(
+            (row0_enable_rect.left + row0_enable_rect.right) * 0.5,
+            (row0_enable_rect.top + row0_enable_rect.bottom) * 0.5,
+        ),
+        None
+    );
+
+    // Keyboard focus traversal wraps back cleanly and auto-scrolls row 0 back into view.
+    state.focused = Some(ControlId::MinimizeToTrayOnClose);
+    let moved = state.move_focus(true);
+    assert_eq!(moved, Some(ControlId::MasterMute));
+    state.ensure_control_visible(ControlId::DeviceEnable(0));
+    assert!(
+        state.rows[0].card_rect.top >= state.list_viewport.top - 1.0,
+        "row 0 did not scroll back into view: {:?}",
+        state.rows[0].card_rect
+    );
+
+    // Every UIA runtime ID across all 24 devices + chrome controls must be unique and positive.
+    let mut uia_ids = HashSet::new();
+    for ctrl in &state.controls {
+        let id = ctrl.uia_runtime_id();
+        assert!(id > 0, "non-positive uia_runtime_id {id} for {:?}", ctrl.id);
+        assert!(
+            uia_ids.insert(id),
+            "duplicate uia_runtime_id {id} for {:?}",
+            ctrl.id
+        );
+    }
+
+    // TrayMenuModel must expose all 24 devices without truncation.
+    let tray_model = TrayMenuModel::from_state(&state);
+    assert_eq!(tray_model.devices.len(), N);
+    for (i, item) in tray_model.devices.iter().enumerate() {
+        assert_eq!(item.endpoint_id, format!("{{0.0.0.0}}.{{DEV-{i:02}}}"));
+        assert!(item.enabled);
+    }
+}
+
+#[test]
+fn ui_state_and_tray_64_plus_devices_surrogate_emoji_scrollbar_and_uia_bounds() {
+    use multi_audio::ui::controls::{ControlNode, ControlRole, DipRect};
+    use multi_audio::ui::tray::TrayManager;
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+    const ONLINE_N: usize = 64;
+    const OFFLINE_N: usize = 2;
+    const TOTAL_N: usize = ONLINE_N + OFFLINE_N;
+
+    let mut sink_configs = Vec::with_capacity(TOTAL_N);
+    let mut devices = Vec::with_capacity(ONLINE_N);
+
+    for i in 0..ONLINE_N {
+        let ep_id = format!("{{0.0.0.0}}.{{DEV64-{i:03}}}");
+        // Include 4-byte UTF-8 / UTF-16 surrogate-pair emoji in friendly names.
+        let name = format!("🎧 Studio Output 🔊 #{i:02} 🎶");
+        let handle = SinkTelemetryHandle::new_inactive();
+        handle.set_state(SinkRuntimeState::ActiveStreaming);
+        sink_configs.push(SinkConfig {
+            endpoint_id: ep_id.clone(),
+            display_name: name.clone(),
+            enabled: i != 0,
+            volume_percent: 100,
+            muted: false,
+            delay_ms: 0,
+        });
+        let mut desc = make_device(
+            &ep_id,
+            &name,
+            DeviceTransportKind::UsbAudio,
+            true,
+            if i == 0 { None } else { Some(handle) },
+        );
+        if i == 0 {
+            desc.blocked_by_feedback_guard = true;
+        }
+        devices.push(desc);
+    }
+
+    for j in 0..OFFLINE_N {
+        sink_configs.push(SinkConfig {
+            endpoint_id: format!("{{0.0.0.0}}.{{OFFLINE64-{j:02}}}"),
+            display_name: format!("🔊 Saved BT Offline #{j:02} 🎧"),
+            enabled: true,
+            volume_percent: 85,
+            muted: false,
+            delay_ms: 50,
+        });
+    }
+
+    let cfg = AppConfig {
+        schema_version: 1,
+        master_muted: false,
+        active_profile_id: "many66".to_string(),
+        app_settings: AppSettings::default(),
+        profiles: vec![RoutingProfile {
+            id: "many66".to_string(),
+            name: "🎧 66 Devices".to_string(),
+            sinks: sink_configs,
+        }],
+    };
+
+    let mut state = UiState::new(cfg);
+    state.apply_devices_snapshot(
+        CaptureModeStatus::EndpointLoopbackFallback {
+            captured_endpoint_hash: 0xDEAD_BEEF,
+        },
+        false,
+        devices,
+    );
+
+    assert_eq!(state.rows.len(), TOTAL_N);
+    assert_eq!(state.active_streaming_count(), ONLINE_N - 1);
+    assert!(state.max_scroll_dip > 5_000.0);
+
+    // Check scrollbar geometry at top, middle, and bottom scroll positions.
+    for &frac in &[0.0_f32, 0.5_f32, 1.0_f32] {
+        state.scroll_offset_dip = state.max_scroll_dip * frac;
+        state.relayout();
+        let track = state
+            .scrollbar_track
+            .expect("scrollbar_track must exist at N=66");
+        let thumb = state
+            .scrollbar_thumb
+            .expect("scrollbar_thumb must exist at N=66");
+        assert!(
+            thumb.height() >= 28.0,
+            "thumb height {} < 28.0 at frac={frac}",
+            thumb.height()
+        );
+        assert!(
+            thumb.top >= track.top - 0.01 && thumb.bottom <= track.bottom + 0.01,
+            "thumb {thumb:?} escaped track {track:?} at frac={frac}"
+        );
+    }
+
+    // UIA runtime IDs must remain strictly unique and positive across all 66 rows + chrome.
+    let mut uia_ids = HashSet::new();
+    for ctrl in &state.controls {
+        let id = ctrl.uia_runtime_id();
+        assert!(id > 0);
+        assert!(uia_ids.insert(id), "duplicate uia_runtime_id {id}");
+    }
+
+    // Extreme usize::MAX index in uia_runtime_id must saturate without panic/overflow.
+    let extreme_node = ControlNode {
+        id: ControlId::DeviceDelayPlus(usize::MAX),
+        rect: DipRect::new(0.0, 0.0, 10.0, 10.0),
+        role: ControlRole::Button,
+        name: "extreme".to_string(),
+        enabled: true,
+        checked: false,
+        range_min: 0.0,
+        range_max: 1.0,
+        range_val: 0.0,
+        range_small: 1.0,
+        range_large: 1.0,
+    };
+    assert_eq!(extreme_node.uia_runtime_id(), i32::MAX);
+
+    // TrayMenuModel preserves all 64 online devices including surrogate-pair emoji names.
+    let model = TrayMenuModel::from_state(&state);
+    assert_eq!(model.devices.len(), ONLINE_N);
+    assert!(model.devices[0].blocked);
+    assert!(model.devices[63].friendly_name.contains("🎧"));
+    assert!(model.devices[63].friendly_name.contains("🎶"));
+
+    // Exercise TrayManager tooltip builder safely with null HWND (non-intrusive).
+    let mut mgr = TrayManager::new_with_icon(HWND::default(), HICON::default());
+    mgr.update_tooltip(false, ONLINE_N);
+    mgr.update_tooltip(true, ONLINE_N);
+    mgr.remove();
 }

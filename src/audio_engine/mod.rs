@@ -99,8 +99,8 @@ pub fn start_engine(initial_config: &AppConfig) -> Result<EngineController, Engi
         .master
         .master_muted
         .store(initial_config.master_muted, Ordering::Relaxed);
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EngineCommand>(128);
-    let (event_tx, event_rx) = mpsc::sync_channel::<EngineEvent>(128);
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EngineCommand>(1024);
+    let (event_tx, event_rx) = mpsc::sync_channel::<EngineEvent>(2048);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     let spawned = spawn_control_thread(

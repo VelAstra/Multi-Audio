@@ -15,14 +15,14 @@ Windows natively routes system audio to a single default multimedia output devic
 2. **Whole-Room / Multi-Zone Listeners**: A user filling a living room, studio, or desk setup by combining built-in laptop speakers, an external wired/HDMI/USB speaker, and Bluetooth speakers simultaneously, with lip-sync / acoustic echo alignment.
 3. **Creators & Streamers**: A user monitoring live desktop audio on wired headphones while simultaneously sending a level-matched feed to an HDMI capture device, secondary monitor, or desk speaker with instant mute control.
 
-### 2.2 Flagship 4-Device Scenario (Reference Acceptance Workflow)
-A single Windows 10/11 user activates all four of the following outputs simultaneously in Multi-Audio:
+### 2.2 Reference Multi-Device Scenario (4+ Transports Baseline, Scaling to Arbitrary `N`)
+A single Windows 10/11 user activates arbitrarily many (`N`) connected output endpoints simultaneously—including a baseline multi-transport mix of four or more distinct outputs such as:
 1. **Laptop Built-In Speakers** (Realtek/HDA, `48 kHz, 2ch`) — delayed (e.g., `+180 ms`) to acoustically align with Bluetooth.
-2. **External Wired / HDMI / USB Speaker** (`48 kHz` or `96 kHz, 2ch`) — independent volume (`0–200%`) and delay alignment (`0–500 ms`).
+2. **External Wired / HDMI / USB Speaker(s)** (`48 kHz` or `96 kHz, 2ch`) — independent volume (`0–200%`) and delay alignment (`0–500 ms`).
 3. **Bluetooth A2DP Device #1** (Headphones/Speaker, `44.1 kHz` or `48 kHz, 2ch`) — anchor reference (`0 ms` delay) with elevated radio jitter buffering.
-4. **Bluetooth A2DP Device #2** (Second Headphones/Speaker, `44.1 kHz` or `48 kHz, 2ch`) — independent crystal clock compensated via adaptive PI resampling while sharing the host Bluetooth ACL radio.
+4. **Bluetooth A2DP Device #2** (Second Headphones/Speaker, `44.1 kHz` or `48 kHz, 2ch`) — independent crystal clock compensated via adaptive PI resampling while sharing the host Bluetooth ACL radio, alongside any additional connected USB, HDMI, wired, or wireless outputs.
 
-If one Bluetooth device powers off mid-playback, the remaining three outputs continue playing seamlessly with zero glitches, and the disconnected device shows as offline/reconnecting and auto-restores when powered back on.
+If one Bluetooth device powers off mid-playback, all remaining outputs continue playing seamlessly with zero glitches, and the disconnected device shows as offline/reconnecting and auto-restores when powered back on.
 
 ---
 
@@ -31,7 +31,7 @@ If one Bluetooth device powers off mid-playback, the remaining three outputs con
 | ID | Requirement | Priority | Acceptance Criteria |
 |---|---|---|---|
 | **FR-1** | **Device Discovery & Hot-Plug** | P0 | Enumerate all active `eRender` WASAPI endpoints (`PKEY_Device_FriendlyName`, form factor, channels, sample rate, Bluetooth profile A2DP Stereo vs HFP Hands-Free). React dynamically to plug/unplug, default-device changes, and Bluetooth connect/disconnect via `IMMNotificationClient` without crashing or interrupting unaffected sinks. |
-| **FR-2** | **Simultaneous Multi-Sink Output** | P0 | Route captured system audio simultaneously to `N` active output endpoints (2–8+ concurrent sinks, including built-in, wired/HDMI/USB, and **2+ concurrent Bluetooth A2DP devices**). |
+| **FR-2** | **Simultaneous Multi-Sink Output** | P0 | Route captured system audio simultaneously to arbitrarily many (`N`) connected output endpoints with no fixed device or slot limit (including built-in, wired/HDMI/USB, and **2+ concurrent Bluetooth A2DP devices**). |
 | **FR-3** | **Capture Modes & Self-Routing Feedback Guard** | P0 | On Windows 10 Build `20348+` / Windows 11, use Process Loopback excluding Multi-Audio's own PID tree (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`). On older Windows 10 builds (`19041–19045`) or when process loopback is unavailable, fall back to default-endpoint loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and enforce a mandatory **Self-Routing Feedback Guard** that blocks activating the captured endpoint as an output sink and displays a clear blocked status badge. |
 | **FR-4** | **Per-Device Controls & Live Level Meters** | P0 | Every device card provides: (a) **Enable/Disable toggle**, (b) **Independent volume slider (`0%–200%`)** with smooth `5–15 ms` anti-zipper gain ramping and soft-clip protection, (c) **Per-device Mute toggle**, (d) **Latency/Delay offset control (`0–500 ms` in `1 ms` steps)**, and (e) **Live audio level meter** displaying real-time RMS level and decaying peak-hold indicator. |
 | **FR-5** | **Format, Channel & Clock-Drift Adaptation** | P0 | Transparently adapt mixed sample rates (`44.1 kHz`, `48 kHz`, `96 kHz`, `16 kHz` / `8 kHz` HFP) and channel layouts (`1ch` mono HFP via `0.5*(L+R)`, `2ch` stereo, `5.1`/`7.1` surround). Run an adaptive EWMA/PI clock-drift resampler per sink to absorb `±ppm` hardware crystal skew over multi-hour sessions without underruns/overflows. Automatically scale up Bluetooth jitter headroom when **2+ BT sinks** are active and display a clear warning badge if an HFP mono/telephony profile is active. |
@@ -49,8 +49,8 @@ If one Bluetooth device powers off mid-playback, the remaining three outputs con
 |---|---|---|
 | **Portable `.exe` Size (`Multi-Audio.exe`)** | **< 5 MB** (`~0.61 MB` measured) | Release build (`x86_64-pc-windows-msvc`, `+crt-static`, LTO + symbol stripping); zero external VC++ or OS-extra runtime DLLs beyond standard Windows 10/11 components. |
 | **Installer Artifact** | **< 6 MB** (`Multi-Audio-vX.Y.Z-win64-setup.exe`) | Inno Setup 6 installer (or optional WiX `.msi`) installing `Multi-Audio.exe`, Start Menu shortcuts, optional Startup entry, and clean uninstaller. |
-| **Idle Resident RAM** | **< 20 MB** (target `~6–15 MB`) | Measured with tray active and routing 2–4 sinks. |
-| **Steady-State CPU Usage** | **< 2%** (1–4 active sinks on modern x64 CPU) | MMCSS `"Pro Audio"` audio threads; zero-allocation lock-free DSP; throttled UI meter repaint (~30–60 Hz only when window is visible). |
+| **Idle Resident RAM** | **< 20 MB** (target `~6–15 MB`) | Measured with tray active under typical multi-sink routing (`2–4+` sinks). |
+| **Steady-State CPU Usage** | **< 2%** (typical multi-sink routing on modern x64 CPU) | MMCSS `"Pro Audio"` audio threads; zero-allocation lock-free DSP; throttled UI meter repaint (~30–60 Hz only when window is visible). |
 | **Cold Startup Time** | **< 50 ms** | Native Win32 entrypoint to single-instance check and `Shell_NotifyIconW` tray registration. |
 | **Added Engine Latency** | **`<= 35–45 ms`** (wired/USB baseline) | Shared-mode event-driven WASAPI (`10 ms` quanta + small wired SPSC cushion); auto-scaled `80–160 ms` jitter cushion when 2+ Bluetooth sinks are active; user-configurable `0–500 ms` delay offset. |
 | **Audio Path Reliability** | **Zero allocations, zero locks, zero panics on audio threads** | Proven deterministically via speaker-less simulation harness (`tests/audio_sim/`) including `±ppm` drift, BT jitter bursts, `AUDCLNT_BUFFERFLAGS_SILENT`, and `AUDCLNT_E_DEVICE_INVALIDATED` fault injection. |

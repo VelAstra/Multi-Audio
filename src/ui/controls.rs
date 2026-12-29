@@ -1,6 +1,6 @@
 use crate::core::types::{
     AppConfig, CaptureModeStatus, DeviceDescriptor, DeviceTransportKind, EndpointId,
-    RoutingProfile, SharedTelemetryTable, SinkConfig, SinkRuntimeState, SinkTelemetrySnapshot,
+    RoutingProfile, SharedTelemetryTable, SinkConfig, SinkRuntimeState, SinkTelemetryHandle,
     MAX_DELAY_MS, MAX_VOLUME_PERCENT, MIN_DB_X10,
 };
 
@@ -78,6 +78,13 @@ pub struct ControlNode {
     pub range_large: f64,
 }
 
+fn device_runtime_id(idx: usize, offset: i32) -> i32 {
+    let base = i32::try_from(idx).unwrap_or(i32::MAX);
+    2000i32
+        .saturating_add(base.saturating_mul(16))
+        .saturating_add(offset)
+}
+
 impl ControlNode {
     /// Stable integer runtime ID for Win32 UI Automation fragment tracking.
     pub fn uia_runtime_id(&self) -> i32 {
@@ -91,13 +98,13 @@ impl ControlNode {
             ControlId::ProfileDelete => 1007,
             ControlId::StartWithWindows => 1008,
             ControlId::MinimizeToTrayOnClose => 1009,
-            ControlId::DeviceEnable(i) => 2000 + (i as i32) * 16 + 1,
-            ControlId::DeviceVolume(i) => 2000 + (i as i32) * 16 + 2,
-            ControlId::DeviceMute(i) => 2000 + (i as i32) * 16 + 3,
-            ControlId::DeviceDelayMinus(i) => 2000 + (i as i32) * 16 + 4,
-            ControlId::DeviceDelayBar(i) => 2000 + (i as i32) * 16 + 5,
-            ControlId::DeviceDelayPlus(i) => 2000 + (i as i32) * 16 + 6,
-            ControlId::DeviceRemoveOffline(i) => 2000 + (i as i32) * 16 + 7,
+            ControlId::DeviceEnable(i) => device_runtime_id(i, 1),
+            ControlId::DeviceVolume(i) => device_runtime_id(i, 2),
+            ControlId::DeviceMute(i) => device_runtime_id(i, 3),
+            ControlId::DeviceDelayMinus(i) => device_runtime_id(i, 4),
+            ControlId::DeviceDelayBar(i) => device_runtime_id(i, 5),
+            ControlId::DeviceDelayPlus(i) => device_runtime_id(i, 6),
+            ControlId::DeviceRemoveOffline(i) => device_runtime_id(i, 7),
         }
     }
 }
@@ -125,7 +132,7 @@ pub struct DeviceRowState {
     pub is_default_render: bool,
     pub is_online: bool,
     pub blocked_by_feedback_guard: bool,
-    pub telemetry_slot: Option<usize>,
+    pub telemetry: Option<SinkTelemetryHandle>,
     pub runtime_state: SinkRuntimeState,
     pub enabled: bool,
     pub volume_percent: u16,
@@ -296,7 +303,7 @@ impl UiState {
                 r.is_online
                     && r.enabled
                     && !r.blocked_by_feedback_guard
-                    && r.telemetry_slot.is_some()
+                    && r.telemetry.is_some()
                     && matches!(
                         r.runtime_state,
                         SinkRuntimeState::ActiveStreaming
@@ -325,14 +332,14 @@ impl UiState {
         &mut self,
         endpoint_id: &str,
         state: SinkRuntimeState,
-        telemetry_slot: Option<usize>,
+        telemetry: Option<SinkTelemetryHandle>,
     ) {
         if let Some(dev) = self
             .live_devices
             .iter_mut()
             .find(|d| d.endpoint_id.eq_ignore_ascii_case(endpoint_id))
         {
-            dev.telemetry_slot = telemetry_slot;
+            dev.telemetry = telemetry.clone();
             if state == SinkRuntimeState::BlockedByFeedbackGuard {
                 dev.blocked_by_feedback_guard = true;
             }
@@ -343,7 +350,7 @@ impl UiState {
             .find(|r| r.endpoint_id.eq_ignore_ascii_case(endpoint_id))
         {
             row.runtime_state = state;
-            row.telemetry_slot = telemetry_slot;
+            row.telemetry = telemetry;
             if state == SinkRuntimeState::BlockedByFeedbackGuard {
                 row.blocked_by_feedback_guard = true;
             }
@@ -358,15 +365,12 @@ impl UiState {
         self.src_sample_rate_hz = master.src_sample_rate_hz;
 
         for row in &mut self.rows {
-            if let Some(slot_idx) = row.telemetry_slot {
-                if slot_idx < table.slots.len() {
-                    let snap: SinkTelemetrySnapshot = table.slots[slot_idx].load_snapshot();
-                    row.rms_db_x10 = snap.rms_db_x10;
-                    row.peak_db_x10 = snap.peak_db_x10;
-                    row.drift_ppm_x10 = snap.drift_ppm_x10;
-                    row.buffer_fill_pct = snap.buffer_fill_pct;
-                    row.runtime_state = snap.state;
-                }
+            if let Some(snap) = row.telemetry.as_ref().map(|t| t.load_snapshot()) {
+                row.rms_db_x10 = snap.rms_db_x10;
+                row.peak_db_x10 = snap.peak_db_x10;
+                row.drift_ppm_x10 = snap.drift_ppm_x10;
+                row.buffer_fill_pct = snap.buffer_fill_pct;
+                row.runtime_state = snap.state;
             } else {
                 row.rms_db_x10 = MIN_DB_X10;
                 row.peak_db_x10 = MIN_DB_X10;
@@ -415,7 +419,7 @@ impl UiState {
                 SinkRuntimeState::OfflineSaved
             } else if !enabled {
                 SinkRuntimeState::Inactive
-            } else if dev.telemetry_slot.is_none() {
+            } else if dev.telemetry.is_none() {
                 match prev_state {
                     Some(SinkRuntimeState::DeviceError { hresult }) => {
                         SinkRuntimeState::DeviceError { hresult }
@@ -452,7 +456,7 @@ impl UiState {
                 is_default_render: dev.is_default_render,
                 is_online: dev.is_online,
                 blocked_by_feedback_guard: dev.blocked_by_feedback_guard,
-                telemetry_slot: dev.telemetry_slot,
+                telemetry: dev.telemetry.clone(),
                 runtime_state,
                 enabled,
                 volume_percent,
@@ -482,7 +486,7 @@ impl UiState {
                     is_default_render: false,
                     is_online: false,
                     blocked_by_feedback_guard: false,
-                    telemetry_slot: None,
+                    telemetry: None,
                     runtime_state: SinkRuntimeState::OfflineSaved,
                     enabled: saved.enabled,
                     volume_percent: saved.volume_percent.min(MAX_VOLUME_PERCENT),

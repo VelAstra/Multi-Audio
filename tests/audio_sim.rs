@@ -1,5 +1,7 @@
 #[path = "audio_sim/alloc_guard.rs"]
 mod alloc_guard;
+#[path = "audio_sim/gate2_probes.rs"]
+mod gate2_probes;
 #[path = "audio_sim/generators.rs"]
 mod generators;
 #[path = "audio_sim/metrics.rs"]

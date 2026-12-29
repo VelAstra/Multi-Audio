@@ -17,7 +17,7 @@ Therefore, Multi-Audio relies on a **speaker-less audio simulation harness** (`t
 - **Config Serialization**: Backward-compatible persistence and offline-device retention.
 
 ### Level 2: Integration Tests (`tests/integration/`)
-- **Control Queue & Slot Lifecycle**: Adding/retiring sinks via lock-free command queue without blocking simulated capture blocks.
+- **Control Queue & Arbitrary-`N` Slot Lifecycle**: Adding, replacing, and retiring arbitrarily many sinks (`24`, `32`, `64+`) via lock-free command/retirement queues, `pending_retire` flushing under constrained `retired_tx` capacity, and off-thread `drain_for_shutdown()` reclamation without blocking simulated capture blocks.
 - **Self-Routing Feedback Guard**: Confirming legacy endpoint-loopback mode rejects routing back to the captured endpoint ID while Win10 20348+ process-exclusion mode allows it.
 - **Mock `IMMNotificationClient` State Machine**: Rapid device disable, default-device switch, and A2DP-to-HFP format change transitions.
 
@@ -29,6 +29,7 @@ Deterministic offline and real-time-clocked simulation tests requiring zero audi
 4. **Mixed Sample Rate & Profile Mismatch**: Capture 48 kHz stereo while simultaneously feeding 44.1 kHz stereo (A2DP), 96 kHz stereo (USB DAC), and 16 kHz mono (BT HFP); measure spectral purity / THD+N and phase/delay alignment.
 5. **Hot-Plug Fault Injection**: Inject `AUDCLNT_E_DEVICE_INVALIDATED` on Sink #2 mid-chirp and assert Sinks #1 and #3 exhibit zero dropped frames or sample discontinuities.
 6. **Silence Flag Transitions**: Toggle `AUDCLNT_BUFFERFLAGS_SILENT` on capture and verify downstream fade/zeroing without clicks or denormal CPU spikes.
+7. **Arbitrary-`N` (`> 16` Sinks) Scaling & Zero-Allocation Audit**: Simultaneously route `24` concurrent virtual sinks across mixed rates (`44.1 / 48 / 96 / 16 kHz`), transport classes, `±ppm` drift, BT jitter bursts, and mid-stream add/retire churn wrapped in `assert_zero_allocs` around `CaptureFanOut::process_capture_quantum` and `SinkDspProcessor::process_render_quantum` (`0` allocs/deallocs, `0` underruns/overruns, `THD+N < -70 dB`).
 
 ---
 

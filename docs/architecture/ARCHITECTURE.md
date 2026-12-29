@@ -33,8 +33,8 @@ Multi-Audio enforces a strict layered crate-internal module DAG so pure DSP, loc
 | Thread | COM Apartment | Scheduling Priority | Lifecycle & Responsibilities | Real-Time Safety Rules |
 |---|---|---|---|---|
 | **UI / Tray Thread** (`main`) | `COINIT_APARTMENTTHREADED` (STA) | Normal UI | Win32 message pump, `Shell_NotifyIconW` + `TaskbarCreated` recovery, Direct2D/DirectWrite rendering (~30–60 Hz meter timer when visible), keyboard/UIA accessibility, send `EngineCommand`, poll `EngineEvent` + atomics, persist `config.json`. | Never holds WASAPI COM objects; never blocks on audio loops. |
-| **Engine Control / Hot-Plug Thread** | `COINIT_MULTITHREADED` (MTA) | Normal | Owns `IMMDeviceEnumerator` and `IMMNotificationClient`, classifies A2DP/HFP/wired devices, allocates `SpscRingBuffer` + `DelayLine` + `Resampler` + `SinkAtomics` off-thread, activates `IAudioClient` for capture/render, posts `AddSink`/`RetireSink` to capture thread, reclaims retired sink memory, manages exponential-backoff reconnects. | Never runs sample loops; all heap alloc/free happens here. |
-| **Capture / Fan-Out Thread** | `COINIT_MULTITHREADED` (MTA) | MMCSS `"Pro Audio"` (`AvSetMmThreadCharacteristicsW`) | Captures system audio via `IAudioCaptureClient`, checks `AUDCLNT_BUFFERFLAGS_SILENT`, drains `ControlCommand` into fixed pre-allocated `MAX_SINKS = 16` slot table, writes `f32` stereo frames into each active sink's SPSC producer, updates master level atomics. | **Zero heap alloc/free, zero Mutex/RwLock, zero I/O/logging, zero panics, MXCSR FTZ+DAZ enabled.** |
+| **Engine Control / Hot-Plug Thread** | `COINIT_MULTITHREADED` (MTA) | Normal | Owns `IMMDeviceEnumerator` and `IMMNotificationClient`, classifies A2DP/HFP/wired devices, allocates `SpscRingBuffer` + `DelayLine` + `Resampler` + `SinkTelemetryHandle` + `Box<SinkSlotInner>` nodes off-thread, activates `IAudioClient` for capture/render, stages & pushes `AddSink`/`RetireSink` via FIFO queue + `rtrb` command ring (`256` cap with `pending_fanout_cmds` staging), reclaims retired sink memory (`retired_rx` + `drain_for_shutdown`), manages exponential-backoff reconnects. | Never runs sample loops; all heap alloc/free happens here. |
+| **Capture / Fan-Out Thread** | `COINIT_MULTITHREADED` (MTA) | MMCSS `"Pro Audio"` (`AvSetMmThreadCharacteristicsW`) | Captures system audio via `IAudioCaptureClient`, checks `AUDCLNT_BUFFERFLAGS_SILENT`, drains `CaptureControlCmd` into an unbounded intrusive lock-free linked list (`CaptureFanOut`) of off-thread-allocated `SinkSlotProducer` nodes, writes `f32` stereo frames into each active sink's SPSC producer, updates master level atomics, and stages retired nodes into `retired_tx` / intrusive `pending_retire_head`. | **Zero heap alloc/free, zero Mutex/RwLock, zero I/O/logging, zero panics, MXCSR FTZ+DAZ enabled.** |
 | **Per-Sink Render Thread** (1 per active sink) | `COINIT_MULTITHREADED` (MTA) | MMCSS `"Pro Audio"` (`AvSetMmThreadCharacteristicsW`) | Waits on `WaitForMultipleObjects([audio_event, stop_event], 200ms)`, reads from sink's dedicated SPSC consumer, runs delay line + EWMA/PI drift resampler + channel matrix + smooth gain/mute ramp + RMS/peak metering + soft-clip, fills `IAudioRenderClient`, handles `AUDCLNT_E_DEVICE_INVALIDATED` cleanly. | **Zero heap alloc/free, zero Mutex/RwLock, zero I/O/logging, zero panics, MXCSR FTZ+DAZ enabled.** |
 
 ---
@@ -50,16 +50,17 @@ Multi-Audio enforces a strict layered crate-internal module DAG so pure DSP, loc
           (AUDCLNT_STREAMFLAGS_LOOPBACK + Self-Routing Feedback Guard)
           │
           ▼  (Sanitized f32 stereo frames; AUDCLNT_BUFFERFLAGS_SILENT -> 0.0)
-  [Capture Fan-Out (Fixed-Capacity Slot Array, MAX_SINKS = 16, Zero-Alloc)]
+  [Capture Fan-Out (Intrusive Off-Thread-Allocated Sink List, Arbitrary N, Zero-Alloc)]
     ├──► [SPSC Ring #1] ──► [Sink Thread #1: Built-in Speakers  (+delay ms)]
     ├──► [SPSC Ring #2] ──► [Sink Thread #2: External USB/HDMI  (+delay ms)]
     ├──► [SPSC Ring #3] ──► [Sink Thread #3: Bluetooth A2DP #1  (high jitter cushion)]
-    └──► [SPSC Ring #4] ──► [Sink Thread #4: Bluetooth A2DP #2  (high jitter cushion)]
+    ├──► [SPSC Ring #4] ──► [Sink Thread #4: Bluetooth A2DP #2  (high jitter cushion)]
+    └──► [SPSC Ring #N] ──► [Sink Thread #N: Any additional active endpoint...]
                                   ▲                        │
-  [Control Thread (MTA)] ─────────┘                        ▼ (Atomic Telemetry)
+  [Control Thread (MTA)] ─────────┘                        ▼ (Per-Sink SinkTelemetryHandle)
     ├── IMMDeviceEnumerator / IMMNotificationClient   [UI Thread (STA, Direct2D)]
-    ├── Off-thread alloc & sink retirement reclamation  (Meters, Cards, Tray, Config)
-    └── Lock-free ControlCommand / RetiredSlot queues
+    ├── Off-thread Box<SinkSlotInner> & Arc alloc/reclaim (Meters, Cards, Tray, Config)
+    └── Lock-free CaptureControlCmd / RetiredSlot queues (+ FIFO pending staging)
 ```
 
 ---
@@ -119,12 +120,14 @@ Multi-Audio enforces a strict layered crate-internal module DAG so pure DSP, loc
 
 ## 6. Explicit IPC, Internal API & Persistence Contracts
 
-### 6.1 Internal UI <-> Engine Contract (`src/core/types.rs`)
-Communication between STA UI (`src/ui/`) and MTA Engine (`src/audio_engine/`) uses a bounded non-blocking command channel (`UI -> EngineControl`), a bounded event channel (`EngineControl -> UI`), and a pre-allocated `Arc<SharedTelemetryTable>` (`Engine <-> UI` lock-free atomic reads/writes):
+### 6.1 Internal UI <-> Engine Contract (`src/core/types.rs` & `src/core/pipeline.rs`)
+Communication between STA UI (`src/ui/`) and MTA Engine (`src/audio_engine/`) uses a bounded non-blocking command channel (`UI -> EngineControl`, cap `1024`), a bounded event channel (`EngineControl -> UI`, cap `2048`), an unbounded `render_exit_tx` channel so `N` exiting render threads never deadlock shutdown, and per-sink `SinkTelemetryHandle(Arc<AtomicSinkTelemetry>)` snapshots alongside `Arc<SharedTelemetryTable>` (`master: AtomicMasterTelemetry`). Because each sink activation allocates its own `SinkTelemetryHandle` off-thread (never reusing global array indices) and `ControlState` / `CaptureFanOut` hold clones until off-thread reclamation, slot-reuse ABA is eliminated and audio threads never execute the final `Arc` drop:
 
 ```rust
-pub const MAX_SINKS: usize = 16;
 pub type EndpointId = String; // WASAPI IMMDevice::GetId() UTF-8 string
+
+#[derive(Clone)]
+pub struct SinkTelemetryHandle(Arc<AtomicSinkTelemetry>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceTransportKind {
@@ -177,7 +180,7 @@ pub struct DeviceDescriptor {
     pub is_default_render: bool,
     pub is_online: bool,
     pub blocked_by_feedback_guard: bool,
-    pub telemetry_slot: Option<usize>,
+    pub telemetry: Option<SinkTelemetryHandle>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +206,7 @@ pub enum EngineEvent {
     SinkStateChanged {
         endpoint_id: EndpointId,
         state: SinkRuntimeState,
-        telemetry_slot: Option<usize>,
+        telemetry: Option<SinkTelemetryHandle>,
     },
     CaptureHealthChanged(CaptureModeStatus),
 }
@@ -220,8 +223,26 @@ pub struct SinkTelemetrySnapshot {
 }
 
 pub struct SharedTelemetryTable {
-    pub slots: [AtomicSinkTelemetry; MAX_SINKS], // state packed in AtomicU64 + live params
     pub master: AtomicMasterTelemetry,
+}
+
+// Intrusive zero-alloc lock-free fan-out in src/core/pipeline.rs:
+pub struct SinkSlotProducer {
+    inner: Box<SinkSlotInner>, // allocated & dropped strictly off audio threads
+}
+
+pub enum CaptureControlCmd {
+    AddSink(SinkSlotProducer),
+    RetireSink { slot_id: u64 },
+    UpdateSourceSampleRate(u32),
+}
+
+pub struct CaptureFanOut {
+    active_head: Option<Box<SinkSlotInner>>,
+    pending_retire_head: Option<Box<SinkSlotInner>>,
+    cmd_rx: rtrb::Consumer<CaptureControlCmd>,
+    retired_tx: rtrb::Producer<SinkSlotProducer>,
+    master_meter: MeterBallistics,
 }
 ```
 
@@ -241,7 +262,7 @@ pub struct SharedTelemetryTable {
   {
     "schema_version": 1,
     "master_muted": false,
-    "active_profile_id": "living-room-4dev",
+    "active_profile_id": "living-room-multi",
     "app_settings": {
       "start_with_windows": false,
       "minimize_to_tray_on_close": true,
@@ -249,8 +270,8 @@ pub struct SharedTelemetryTable {
     },
     "profiles": [
       {
-        "id": "living-room-4dev",
-        "name": "4-Device Living Room",
+        "id": "living-room-multi",
+        "name": "Living Room Multi-Output",
         "sinks": [
           {
             "endpoint_id": "{0.0.0.00000000}.{...}",
@@ -298,7 +319,7 @@ pub struct SharedTelemetryTable {
 | [FanOut] Multi-Audio                        [Master Mute] [Hide] [Close]|
 +-------------------------------------------------------------------------+
 | (*) Capture: Process Loopback (Self-Excluded PID ...) | 48.0 kHz  -inf  |
-| Profile: [ 4-Device Living Room v ]  [Save] [New] [Delete]              |
+| Profile: [ Living Room Multi-Output v ]  [Save] [New] [Delete]          |
 +-------------------------------------------------------------------------+
 | OUTPUT DEVICES (4 active · 2 BT devices (concurrent radio jitter cushion))|
 |                                                                         |
@@ -334,7 +355,7 @@ pub struct SharedTelemetryTable {
 | [ ] Master Mute                      |
 |--------------------------------------|
 | Profiles >                           |
-|   (*) 4-Device Living Room           |
+|   (*) Living Room Multi-Output       |
 |   ( ) Dual Headphones                |
 | Devices >                            |
 |   [x] [SPK] Speakers (Realtek Audio) |
