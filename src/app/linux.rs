@@ -7,7 +7,7 @@ use crate::audio_engine::linux::{
 use crate::core::config::{load_config, resolve_config_path, save_config_atomic};
 use crate::core::types::{AppConfig, SinkConfig, MAX_DELAY_MS, MAX_VOLUME_PERCENT};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn config_path() -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -51,8 +51,8 @@ fn print_sinks() -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     println!(
-        "{:<4} {:<14} {:<8} {:<6} {:<6} {:<40} {}",
-        "#", "TRANSPORT", "RATE", "VOL", "MUTE", "SINK NAME", "DESCRIPTION"
+        "{:<4} {:<14} {:<8} {:<6} {:<6} {:<40} DESCRIPTION",
+        "#", "TRANSPORT", "RATE", "VOL", "MUTE", "SINK NAME"
     );
     let mut names = Vec::with_capacity(sinks.len());
     for (idx, sink) in sinks.iter().enumerate() {
@@ -75,7 +75,7 @@ fn print_sinks() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn save_active_selection(cfg_path: &PathBuf, cfg: &mut AppConfig, sink_names: &[String]) {
+fn save_active_selection(cfg_path: &Path, cfg: &mut AppConfig, sink_names: &[String]) {
     if let Some(profile) = cfg
         .profiles
         .iter_mut()
@@ -99,7 +99,7 @@ fn save_active_selection(cfg_path: &PathBuf, cfg: &mut AppConfig, sink_names: &[
     let _ = save_config_atomic(cfg_path, cfg);
 }
 
-fn run_interactive(cfg_path: &PathBuf, cfg: &mut AppConfig, initial_sinks: Vec<String>) -> i32 {
+fn run_interactive(cfg_path: &Path, cfg: &mut AppConfig, initial_sinks: Vec<String>) -> i32 {
     let mut router = LinuxCombineRouter::new();
     let mut selected = initial_sinks;
 
